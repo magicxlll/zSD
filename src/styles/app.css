@@ -67,6 +67,17 @@ p {
   border: 1px solid var(--color-rule);
 }
 
+.btn svg,
+.icon-btn svg,
+.ui-icon {
+  width: 1.05em;
+  height: 1.05em;
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -0.14em;
+  stroke-width: 1.75;
+}
+
 /* N9 Edge-aligned minimal topbar (with Tauri window drag region) */
 .topbar {
   display: flex;
@@ -306,7 +317,7 @@ p {
   gap: var(--density-gap);
 }
 
-/* Account Card (single containment layer — per-account identity color + DnD reorder) */
+/* Account Card (single containment layer — crisp 1px hairline border, matte color swatch, zero side-stripe) */
 .account-card {
   position: relative;
   display: flex;
@@ -315,7 +326,6 @@ p {
   padding: var(--density-pad);
   background-color: var(--color-paper-2);
   border: 1px solid var(--color-rule);
-  border-inline-start: 4px solid var(--acc-color, var(--color-accent));
   border-radius: var(--card-radius);
   transition:
     border-color var(--dur-micro) var(--ease-out),
@@ -324,9 +334,8 @@ p {
 }
 
 .account-card--active {
-  border-color: color-mix(in oklch, var(--acc-color, var(--color-accent)) 65%, var(--color-rule));
-  border-inline-start-color: var(--acc-color, var(--color-accent));
-  background-color: color-mix(in oklch, var(--acc-color, var(--color-accent)) 9%, var(--color-paper-2));
+  border-color: var(--color-rule-2);
+  background-color: var(--color-paper-3);
 }
 
 .is-dragging {
@@ -387,7 +396,7 @@ p {
 .acc-dot {
   width: 9px;
   height: 9px;
-  border-radius: var(--radius-pill);
+  border-radius: 2px;
   background-color: var(--acc-color, var(--color-accent));
   flex-shrink: 0;
 }
@@ -453,9 +462,9 @@ p {
 }
 
 .pill--active {
-  border-color: var(--acc-color, var(--color-accent));
-  color: var(--acc-color, var(--color-accent));
-  background-color: color-mix(in oklch, var(--acc-color, var(--color-accent)) 14%, transparent);
+  border-color: var(--color-rule-2);
+  color: var(--color-ink);
+  background-color: var(--color-paper-2);
 }
 
 .pill--warn {
@@ -680,14 +689,12 @@ p {
   padding: 0.48rem 0.6rem;
   background-color: var(--color-paper-2);
   border: 1px solid var(--color-rule);
-  border-inline-start: 4px solid var(--acc-color, var(--color-accent));
   border-radius: var(--card-radius);
 }
 
 .compact-row--active {
-  border-color: color-mix(in oklch, var(--acc-color, var(--color-accent)) 65%, var(--color-rule));
-  border-inline-start-color: var(--acc-color, var(--color-accent));
-  background-color: color-mix(in oklch, var(--acc-color, var(--color-accent)) 9%, var(--color-paper-2));
+  border-color: var(--color-rule-2);
+  background-color: var(--color-paper-3);
 }
 
 .compact-row__name {
@@ -829,17 +836,14 @@ p {
 
 .beacon--ok {
   background-color: var(--color-ok);
-  box-shadow: 0 0 0 2px color-mix(in oklch, var(--color-ok) 22%, transparent);
 }
 
 .beacon--warn {
   background-color: var(--color-warn);
-  box-shadow: 0 0 0 2px color-mix(in oklch, var(--color-warn) 25%, transparent);
 }
 
 .beacon--danger {
   background-color: var(--color-danger);
-  box-shadow: 0 0 0 2px color-mix(in oklch, var(--color-danger) 30%, transparent);
   animation: pulse-beacon 1.3s var(--ease-in-out) infinite;
 }
 
@@ -967,7 +971,31 @@ p {
 }
 
 .setting-account-row {
-  border-inline-start: 4px solid var(--acc-color, var(--color-accent));
+  border-color: var(--color-rule);
+}
+
+.orca-action-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.6rem 0.7rem;
+  background-color: var(--color-paper);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--card-radius);
+}
+
+.orca-action-card__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.orca-action-card__desc {
+  font-size: var(--text-2xs);
+  color: var(--color-muted);
 }
 
 .setting-row__info {

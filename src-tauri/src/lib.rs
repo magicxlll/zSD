@@ -29,7 +29,11 @@ use crate::models::{
     AccountSummary, AppSettings, DashboardState, OrcaAccountStatus, SignInFlowState,
     TelemetrySummary, VaultFileData,
 };
-use crate::orca::{fetch_orca_account_status, select_orca_antigravity_account};
+use crate::orca::{
+    fetch_orca_account_status, find_active_antigravity_terminal, find_google_auth_url_in_text,
+    read_orca_terminal_text, select_orca_antigravity_account, send_to_orca_terminal,
+    OrcaTabAuthSession,
+};
 use crate::statusline::{is_orca_statusline_active, set_orca_statusline, write_statusline_cache};
 use crate::telemetry::TelemetryScanner;
 
@@ -447,6 +451,151 @@ async fn sync_account_to_orca(
 }
 
 #[tauri::command]
+async fn orca_quick_switch_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<DashboardState, String> {
+    let (email, creds, known) = {
+        let _probe = state
+            .probe_lock
+            .lock()
+            .map_err(|_| "Probe mutex poisoned".to_string())?;
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let (creds, email) = guard
+            .vault
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| (a.credentials_json.clone(), a.email.clone()))
+            .ok_or_else(|| "Account not found in vault".to_string())?;
+
+        write_native_agy_credential(&creds)?;
+        guard.vault.selected_account_id = Some(account_id.clone());
+        pin_active_account_first(&mut guard.vault);
+        save_vault(&guard.vault)?;
+        let known = guard
+            .orca_status
+            .known_antigravity_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&email));
+        (email, creds, known)
+    };
+
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = write_native_agy_credential(&creds);
+        if known && !email.is_empty() {
+            let _ = select_orca_antigravity_account(&email);
+        }
+        let term = find_active_antigravity_terminal()?;
+        let _ = send_to_orca_terminal(&term.handle, "\x03", false);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = send_to_orca_terminal(&term.handle, "\x04", false);
+        std::thread::sleep(Duration::from_millis(650));
+        send_to_orca_terminal(&term.handle, "agy --continue", true)?;
+        run_refresh_sync(&app_clone, &state_clone, &account_id)
+    })
+    .await
+    .map_err(|e| format!("ORCA quick switch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn orca_tab_logout_auth(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<OrcaTabAuthSession, String> {
+    let (email, known) = {
+        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let email = guard
+            .vault
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.email.clone())
+            .ok_or_else(|| "Account not found in vault".to_string())?;
+        let known = guard
+            .orca_status
+            .known_antigravity_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&email));
+        (email, known)
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        if known && !email.is_empty() {
+            let _ = select_orca_antigravity_account(&email);
+        }
+        let term = find_active_antigravity_terminal()?;
+        send_to_orca_terminal(&term.handle, "/logout", true)?;
+
+        let mut found_url: Option<String> = None;
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(450));
+            if let Ok(txt) = read_orca_terminal_text(&term.handle) {
+                if let Some(url) = find_google_auth_url_in_text(&txt) {
+                    let _ = open_url_in_browser(&url);
+                    found_url = Some(url);
+                    break;
+                }
+            }
+        }
+
+        let message = if found_url.is_some() {
+            format!(
+                "Đã gửi /logout lên tab '{}' và mở trang Google Auth cho {}. Hoàn tất đăng nhập trên trình duyệt hoặc dán mã xác thực vào đây.",
+                term.title, email
+            )
+        } else {
+            format!(
+                "Đã gửi /logout lên tab '{}'. Nếu tab hiện liên kết hoặc yêu cầu mã xác thực, hoàn tất trên trình duyệt rồi dán mã/URL vào đây.",
+                term.title
+            )
+        };
+
+        Ok(OrcaTabAuthSession {
+            terminal_handle: term.handle,
+            terminal_title: term.title,
+            email,
+            auth_url: found_url,
+            message,
+        })
+    })
+    .await
+    .map_err(|e| format!("ORCA logout auth task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn orca_tab_submit_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    terminal_handle: String,
+    code_or_url: String,
+) -> Result<DashboardState, String> {
+    let trimmed = code_or_url.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Vui lòng dán mã xác thực hoặc URL callback.".to_string());
+    }
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        send_to_orca_terminal(&terminal_handle, &trimmed, true)?;
+        std::thread::sleep(Duration::from_millis(1600));
+        let account_id = {
+            let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            let acc = capture_current_login_into_vault(&mut guard.vault, None)?;
+            pin_active_account_first(&mut guard.vault);
+            save_vault(&guard.vault)?;
+            acc.id
+        };
+        run_refresh_sync(&app_clone, &state_clone, &account_id)
+    })
+    .await
+    .map_err(|e| format!("ORCA submit code failed: {e}"))?
+}
+
+#[tauri::command]
 async fn rename_account(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -804,8 +953,13 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
             }
         }
         if let Ok(claude_dir) = claude_cli_dir() {
-            if claude_dir.exists() {
-                let _ = watcher.watch(&claude_dir, RecursiveMode::Recursive);
+            let claude_projects = claude_dir.join("projects");
+            if claude_projects.exists() {
+                let _ = watcher.watch(&claude_projects, RecursiveMode::Recursive);
+            }
+            let claude_settings = claude_dir.join("settings.json");
+            if claude_settings.exists() {
+                let _ = watcher.watch(&claude_settings, RecursiveMode::NonRecursive);
             }
         }
 
@@ -1021,6 +1175,9 @@ pub fn run() {
             capture_current_account,
             switch_account,
             sync_account_to_orca,
+            orca_quick_switch_tab,
+            orca_tab_logout_auth,
+            orca_tab_submit_code,
             rename_account,
             reorder_accounts,
             remove_account,

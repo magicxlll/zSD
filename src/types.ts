@@ -122,6 +122,14 @@ export interface OrcaAccountStatus {
   error: string | null;
 }
 
+export interface OrcaTabAuthSession {
+  terminalHandle: string;
+  terminalTitle: string;
+  email: string;
+  authUrl: string | null;
+  message: string;
+}
+
 export interface SignInFlowState {
   active: boolean;
   phase: string;

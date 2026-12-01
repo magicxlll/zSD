@@ -26,7 +26,7 @@ try {
   const pools = Array.isArray(data.pools) ? data.pools : [];
   const summary = pools.map(p => `${p.tag} ${p.pct}%`).join(' · ');
   const reset = data.nextReset ? ` ↻ ${data.nextReset}` : '';
-  const line = summary ? `◆ ${label} | ${summary}${reset}` : `◆ ${label}`;
+  const line = summary ? `> ${label} | ${summary}${reset}` : `> ${label}`;
   process.stdout.write(line);
 } catch {
   // Silent fallback when zSD cache has not been written yet

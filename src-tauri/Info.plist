@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.vietph.zsd</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>zSD reads Antigravity CLI, Claude Code, and ORCA configuration and session logs stored in your user folder.</string>
+</dict>
+</plist>

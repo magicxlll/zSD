@@ -9,10 +9,12 @@ import "./styles/app.css";
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { icon } from "./icons";
 import type {
   AccountColorId,
   AccountSummary,
   DashboardState,
+  OrcaTabAuthSession,
   QuotaBucket,
   SessionStat,
   SignInFlowState,
@@ -22,21 +24,21 @@ import type {
 type TabId = "quota" | "tokens" | "settings";
 
 const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
-  { id: "technical", name: "Technical", desc: "Midnight slate · Signal cobalt" },
-  { id: "austere", name: "Austere", desc: "Warm carbon · Static 0ms" },
-  { id: "utilitarian", name: "Utilitarian", desc: "Emerald charcoal · High density" },
-  { id: "luxury", name: "Luxury", desc: "Night Foundry · Molten brass" },
+  { id: "technical", name: "Technical", desc: "Obsidian slate · Matte steel" },
+  { id: "austere", name: "Austere", desc: "Graphite carbon · Static 0ms" },
+  { id: "utilitarian", name: "Utilitarian", desc: "Mineral pine · High density" },
+  { id: "luxury", name: "Luxury", desc: "Charcoal foundry · Brushed brass" },
 ];
 
 const ACCOUNT_COLORS: { id: AccountColorId; label: string }[] = [
-  { id: "cobalt", label: "Cobalt" },
-  { id: "emerald", label: "Emerald" },
-  { id: "amber", label: "Amber" },
-  { id: "violet", label: "Violet" },
-  { id: "coral", label: "Coral" },
-  { id: "cyan", label: "Cyan" },
-  { id: "magenta", label: "Magenta" },
-  { id: "lime", label: "Lime" },
+  { id: "cobalt", label: "Slate Blue" },
+  { id: "emerald", label: "Sage" },
+  { id: "amber", label: "Ochre" },
+  { id: "violet", label: "Mauve" },
+  { id: "coral", label: "Clay" },
+  { id: "cyan", label: "Teal" },
+  { id: "magenta", label: "Dusty Rose" },
+  { id: "lime", label: "Olive" },
 ];
 
 const FONT_SCALE_PRESETS = [
@@ -53,15 +55,20 @@ let activeTab: TabId = "quota";
 let toastMessage: string | null = null;
 let toastTimer: number | null = null;
 let switchingAccountId: string | null = null;
-let syncingOrcaEmail: string | null = null;
 let isDraggingAccount = false;
 let pendingState: DashboardState | null = null;
 const tabScrollTop: Record<TabId, number> = { quota: 0, tokens: 0, settings: 0 };
+
 let modalOpen = false;
-let modalMode: "add" | "rename" = "add";
+let modalMode: "add" | "rename" | "orca" = "add";
 let renameTargetId = "";
 let renameValue = "";
 let renameColor: AccountColorId = "cobalt";
+let orcaTargetId = "";
+let orcaTargetEmail = "";
+let orcaTargetLabel = "";
+let orcaTabSession: OrcaTabAuthSession | null = null;
+let orcaCodeValue = "";
 let modalCodeValue = "";
 let modalCodeError = "";
 let modalBusy = false;
@@ -208,7 +215,7 @@ function renderToast() {
     slot.innerHTML = "";
     return;
   }
-  slot.innerHTML = `<div class="toast" role="alert"><span>Lỗi: ${esc(toastMessage)}</span><button type="button" class="icon-btn" id="toast-close" aria-label="Đóng thông báo">✕</button></div>`;
+  slot.innerHTML = `<div class="toast" role="alert"><span>Lỗi: ${esc(toastMessage)}</span><button type="button" class="icon-btn" id="toast-close" aria-label="Đóng thông báo">${icon("x")}</button></div>`;
   document.getElementById("toast-close")?.addEventListener("click", () => {
     toastMessage = null;
     renderToast();
@@ -255,18 +262,18 @@ function renderOrcaBanner(): string {
   const matchedAcc = resolved.email
     ? state.accounts.find((a) => a.email.toLowerCase() === resolved.email!.toLowerCase())
     : null;
-  const accDot = matchedAcc
+  const accSwatch = matchedAcc
     ? `<span class="acc-dot" style="--acc-color: ${getAccountColorCss(matchedAcc.color)}" aria-hidden="true"></span>`
     : `<span class="beacon ${o.connected ? "beacon--ok" : "beacon--warn"}" aria-hidden="true"></span>`;
 
   return `
     <div class="orca-banner">
       <div class="orca-banner__left">
-        ${accDot}
+        ${accSwatch}
         <span>${esc(modeLabel)}:</span>
         <span class="orca-banner__email">${esc(resolved.email || "Chưa gán tài khoản")}</span>
       </div>
-      <span class="pill ${o.connected ? "pill--orca" : ""}">${o.connected ? "ORCA Live" : "ORCA CLI"}</span>
+      <span class="pill ${o.connected ? "pill--orca" : ""}">${icon("terminal2")} ${o.connected ? "ORCA Live" : "ORCA CLI"}</span>
     </div>
   `;
 }
@@ -293,13 +300,17 @@ function renderQuotaCard(acc: AccountSummary): string {
           const pctCls = level === "ok" ? "" : `quota-row__pct--${level}`;
           const alertPill =
             level === "danger"
-              ? `<span class="pill pill--danger">Cạn</span>`
+              ? `<span class="pill pill--danger">${icon("alertTriangle")} Cạn</span>`
               : level === "warn"
-                ? `<span class="pill pill--warn">Thấp</span>`
+                ? `<span class="pill pill--warn">${icon("alertTriangle")} Thấp</span>`
                 : "";
           const resetLabel = fmtResetCountdown(b.resetTime);
           const estLine = computeQuotaTokenEstimate(acc, b);
           const groupTitle = g.description ? `title="${esc(g.description)}"` : "";
+          const resetTitle =
+            resetLabel === "Reset now"
+              ? 'title="Đã tới giờ reset trên server — nhấn làm mới để cập nhật % mới"'
+              : "";
 
           return `
             <div class="quota-row" style="--quota-color: ${qColor}">
@@ -310,7 +321,7 @@ function renderQuotaCard(acc: AccountSummary): string {
                 ${alertPill}
               </div>
               <div class="quota-row__metrics">
-                <span class="quota-row__reset" data-reset-iso="${esc(b.resetTime || "")}">↻ ${esc(resetLabel)}</span>
+                <span class="quota-row__reset" data-reset-iso="${esc(b.resetTime || "")}" ${resetTitle}>${icon("refresh")} <span>${esc(resetLabel)}</span></span>
                 <span class="quota-row__pct ${pctCls}">${pct}%</span>
               </div>
               <progress class="quota-bar" value="${pct}" max="100" aria-label="${esc(g.name)} ${esc(b.name)}"></progress>
@@ -325,7 +336,7 @@ function renderQuotaCard(acc: AccountSummary): string {
 
   const isSwitching = switchingAccountId === acc.id;
   const switchBtn = acc.isActive
-    ? `<span class="pill pill--active">📌 Active</span>`
+    ? `<span class="pill pill--active">${icon("check")} Active</span>`
     : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}" ${isSwitching ? 'data-state="loading" disabled' : ""}>${isSwitching ? "Đang đổi…" : "Dùng TK này"}</button>`;
 
   const orcaResolved = getOrcaResolvedEmail();
@@ -335,22 +346,21 @@ function renderQuotaCard(acc: AccountSummary): string {
   const isOrcaSystem =
     orcaResolved.mode === "system" &&
     orcaResolved.email?.toLowerCase() === acc.email.toLowerCase();
-  const knownInOrca =
-    state?.orcaStatus.knownAntigravityEmails.some(
-      (e) => e.toLowerCase() === acc.email.toLowerCase()
-    ) ?? false;
 
   const orcaPill = isOrcaDirect
-    ? `<span class="pill pill--orca" title="Tài khoản đang chọn/chạy trên ORCA">⚡ ORCA</span>`
+    ? `<span class="pill pill--orca" title="Tài khoản đang chọn/chạy trên ORCA">${icon("bolt")} ORCA</span>`
     : isOrcaSystem
-      ? `<span class="pill pill--orca" title="ORCA đang dùng tài khoản agy hệ thống này">ORCA · Sys</span>`
-      : knownInOrca
-        ? `<button type="button" class="btn" data-action="sync-orca" data-email="${esc(acc.email)}" ${syncingOrcaEmail === acc.email ? 'data-state="loading" disabled' : ""} title="Chọn tài khoản này làm mặc định chạy trên ORCA">${syncingOrcaEmail === acc.email ? "Đang gửi…" : "Gửi ORCA"}</button>`
-        : "";
+      ? `<span class="pill pill--orca" title="ORCA đang dùng tài khoản agy hệ thống này">ORCA Sys</span>`
+      : "";
+
+  const orcaQuickBtn =
+    state?.orcaDetected || state?.orcaStatus.connected
+      ? `<button type="button" class="icon-btn" data-action="open-orca-quick" data-id="${esc(acc.id)}" data-email="${esc(acc.email)}" data-label="${esc(acc.label)}" aria-label="Đăng nhập nhanh qua ORCA cho ${esc(acc.label)}" title="Đăng nhập nhanh trên tab ORCA đang mở">${icon("terminal2")}</button>`
+      : "";
 
   const dragBtn = acc.isActive
-    ? `<span class="drag-handle" title="Tài khoản Active luôn ghim ở đầu bảng" aria-hidden="true">📌</span>`
-    : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả sắp xếp ${esc(acc.label)}" title="Kéo để đổi vị trí">⋮⋮</button>`;
+    ? `<span class="drag-handle" title="Tài khoản Active luôn ghim ở đầu bảng" aria-hidden="true">${icon("pinned")}</span>`
+    : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả sắp xếp ${esc(acc.label)}" title="Kéo để đổi vị trí">${icon("gripVertical")}</button>`;
 
   return `
     <article
@@ -372,7 +382,8 @@ function renderQuotaCard(acc: AccountSummary): string {
         </div>
         <div class="account-card__actions">
           ${switchBtn}
-          <button type="button" class="icon-btn" data-action="refresh-one" data-id="${esc(acc.id)}" aria-label="Cập nhật ${esc(acc.label)}" ${state?.refreshing ? "disabled" : ""}>↻</button>
+          ${orcaQuickBtn}
+          <button type="button" class="icon-btn" data-action="refresh-one" data-id="${esc(acc.id)}" aria-label="Cập nhật ${esc(acc.label)}" ${state?.refreshing ? "disabled" : ""}>${icon("refresh")}</button>
         </div>
       </div>
       ${bodyHtml}
@@ -400,7 +411,9 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
           })
         ) ?? [];
       const nextIso = acc.lastQuota?.groups[0]?.buckets[0]?.resetTime ?? null;
-      const resetTxt = nextIso ? `<span class="quota-row__reset" data-reset-iso="${esc(nextIso)}">↻ ${esc(fmtResetCountdown(nextIso))}</span>` : "";
+      const resetTxt = nextIso
+        ? `<span class="quota-row__reset" data-reset-iso="${esc(nextIso)}">${icon("refresh")} <span>${esc(fmtResetCountdown(nextIso))}</span></span>`
+        : "";
 
       return `
         <div
@@ -408,8 +421,8 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
           style="--acc-color: ${accColor}"
           ${acc.isActive ? "" : `data-reorder-item="compact-row" data-account-id="${esc(acc.id)}"`}
         >
-          ${acc.isActive ? `<span class="drag-handle" aria-hidden="true">📌</span>` : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(acc.label)}">⋮⋮</button>`}
-          <span class="compact-row__name"><span class="acc-dot" aria-hidden="true"></span>${esc(acc.label)}${isOrcaHere ? " ⚡" : ""}</span>
+          ${acc.isActive ? `<span class="drag-handle" aria-hidden="true">${icon("pinned")}</span>` : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(acc.label)}">${icon("gripVertical")}</button>`}
+          <span class="compact-row__name"><span class="acc-dot" aria-hidden="true"></span>${esc(acc.label)}${isOrcaHere ? ` ${icon("terminal2")}` : ""}</span>
           <span class="compact-row__pools">${chips.length > 0 ? chips.join("") : acc.lastQuota?.status === "error" ? "Lỗi" : "—"}${resetTxt}</span>
           ${
             acc.isActive
@@ -432,7 +445,7 @@ function renderEmptyAccounts(): string {
         ${
           native?.signedIn
             ? `Phát hiện phiên <code>agy</code> hiện tại (${esc(native.email || "đã đăng nhập")}). Lưu vào Vault trong 1 lần đầu để theo dõi đa tài khoản.`
-            : "Đăng nhập Google qua `agy` để bắt đầu theo dõi dung lượng và thời gian reset."
+            : "Đăng nhập Google qua <code>agy</code> để bắt đầu theo dõi dung lượng và thời gian reset."
         }
       </p>
       <div class="row-actions">
@@ -441,7 +454,7 @@ function renderEmptyAccounts(): string {
             ? `<button type="button" class="btn btn--primary" data-action="capture-current">Lưu tài khoản hiện tại</button>`
             : ""
         }
-        <button type="button" class="btn" data-action="open-add-dialog">+ Thêm tài khoản Google</button>
+        <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm tài khoản Google</button>
       </div>
     </section>
   `;
@@ -462,8 +475,8 @@ function renderQuotaPanel(): string {
       ${renderOrcaBanner()}
       ${cards}
       <div class="row-between">
-        <button type="button" class="btn" data-action="open-add-dialog">+ Thêm tài khoản</button>
-        <button type="button" class="btn" data-action="refresh-all" ${state.refreshing ? 'data-state="loading" disabled' : ""}>${state.refreshing ? "Đang đồng bộ…" : "↻ Đồng bộ tất cả"}</button>
+        <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm tài khoản</button>
+        <button type="button" class="btn" data-action="refresh-all" ${state.refreshing ? 'data-state="loading" disabled' : ""}>${icon("refresh")} ${state.refreshing ? "Đang đồng bộ…" : "Đồng bộ tất cả"}</button>
       </div>
       <p class="quota-note">*API Google Antigravity chỉ cấp % còn lại; hạn mức token tổng (~) là ước lượng động từ log cục bộ.</p>
     </div>
@@ -517,7 +530,7 @@ function renderTokensPanel(): string {
             return `
               <tr>
                 <td>
-                  <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "● " : ""}${esc(s.title)}</div>
+                  <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "[LIVE] " : ""}${esc(s.title)}</div>
                   <span class="model-sub-id">${esc(srcTag + modelInfo)}</span>
                 </td>
                 <td class="num">
@@ -535,8 +548,8 @@ function renderTokensPanel(): string {
 
   const stepSummaryBadge =
     highStepCount > 0
-      ? `<span class="pill pill--warn">⚠ ${highStepCount} phiên gần/vượt ${stepLimit} step</span>`
-      : `<span class="pill pill--active">● Step tối ưu (&lt;${stepLimit})</span>`;
+      ? `<span class="pill pill--warn">${icon("alertTriangle")} ${highStepCount} phiên gần/vượt ${stepLimit} step</span>`
+      : `<span class="pill pill--active">${icon("check")} Step tối ưu (&lt;${stepLimit})</span>`;
 
   return `
     <div class="panel-stack">
@@ -633,7 +646,7 @@ function renderSettingsPanel(): string {
           data-account-id="${esc(a.id)}"
         >
           <div class="account-card__left">
-            <button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(a.label)}">⋮⋮</button>
+            <button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(a.label)}">${icon("gripVertical")}</button>
             <span class="acc-dot" aria-hidden="true"></span>
             <div class="setting-row__info">
               <span class="setting-row__label">${esc(a.label)} ${a.isActive ? "(Active)" : ""}</span>
@@ -641,10 +654,10 @@ function renderSettingsPanel(): string {
             </div>
           </div>
           <div class="row-actions row-actions--tight">
-            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="up" aria-label="Lên" ${idx === 0 ? "disabled" : ""}>↑</button>
-            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="down" aria-label="Xuống" ${idx === state!.accounts.length - 1 ? "disabled" : ""}>↓</button>
-            <button type="button" class="btn" data-action="rename-account" data-id="${esc(a.id)}" data-current="${esc(a.label)}" data-color="${esc(a.color || "cobalt")}">Sửa</button>
-            <button type="button" class="btn btn--danger" data-action="remove-account" data-id="${esc(a.id)}">Xoá</button>
+            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="up" aria-label="Đưa lên" ${idx === 0 ? "disabled" : ""}>${icon("arrowUp")}</button>
+            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="down" aria-label="Đưa xuống" ${idx === state!.accounts.length - 1 ? "disabled" : ""}>${icon("arrowDown")}</button>
+            <button type="button" class="icon-btn" data-action="rename-account" data-id="${esc(a.id)}" data-current="${esc(a.label)}" data-color="${esc(a.color || "cobalt")}" aria-label="Sửa ${esc(a.label)}">${icon("pencil")}</button>
+            <button type="button" class="icon-btn btn--danger" data-action="remove-account" data-id="${esc(a.id)}" aria-label="Xoá ${esc(a.label)}">${icon("trash")}</button>
           </div>
         </div>
       `;
@@ -733,7 +746,7 @@ function renderSettingsPanel(): string {
       <section class="section-block" data-reorder-container="settings">
         <div class="row-between">
           <h2 class="section-block__title">Quản lý & Sắp xếp tài khoản (${state.accounts.length})</h2>
-          <button type="button" class="btn" data-action="open-add-dialog">+ Thêm</button>
+          <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm</button>
         </div>
         ${accountRows || `<p class="quota-note">Chưa có tài khoản đã lưu.</p>`}
       </section>
@@ -764,7 +777,7 @@ function renderModalContent(): string {
     return `
       <div class="modal__head">
         <h2 class="modal__title">Sửa tài khoản</h2>
-        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">✕</button>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
       </div>
       <div class="modal__body">
         <div class="field">
@@ -795,12 +808,73 @@ function renderModalContent(): string {
     `;
   }
 
+  if (modalMode === "orca") {
+    if (!orcaTabSession) {
+      return `
+        <div class="modal__head">
+          <h2 class="modal__title">Đăng nhập nhanh qua ORCA</h2>
+          <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+        </div>
+        <div class="modal__body">
+          <p class="quota-note">Tài khoản: <strong>${esc(orcaTargetLabel)}</strong> (${esc(orcaTargetEmail)})</p>
+
+          <div class="orca-action-card">
+            <span class="orca-action-card__title">${icon("bolt")} Chuyển nhanh &amp; Mở lại agy trên tab ORCA</span>
+            <span class="orca-action-card__desc">Cập nhật credential từ Vault, đồng bộ ORCA sang tài khoản này, đóng phiên hiện tại và chạy <code>agy --continue</code> ngay trên tab ORCA đang mở (không cần Auth Google lại).</span>
+            <button type="button" class="btn btn--primary" id="orca-quick-switch-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+              ${modalBusy ? "Đang chuyển tab ORCA…" : "Chuyển ngay trên tab ORCA"}
+            </button>
+          </div>
+
+          <div class="orca-action-card">
+            <span class="orca-action-card__title">${icon("login")} Chạy /logout &amp; Auth Google trên tab ORCA</span>
+            <span class="orca-action-card__desc">Gửi lệnh <code>/logout</code> trực tiếp vào tab ORCA hiện tại, tự mở trang xác thực Google và hỗ trợ nạp mã callback lên chính tab đó.</span>
+            <button type="button" class="btn" id="orca-logout-auth-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+              ${modalBusy ? "Đang gửi /logout…" : "Chạy /logout &amp; Auth Google"}
+            </button>
+          </div>
+          ${modalCodeError ? `<span class="field__helper field__helper--error">${esc(modalCodeError)}</span>` : ""}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="modal__head">
+        <h2 class="modal__title">Xác thực Google trên tab ORCA</h2>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+      </div>
+      <div class="modal__body">
+        <p class="quota-note">${esc(orcaTabSession.message)}</p>
+        <div class="field">
+          <label class="field__label" for="orca-code-input">Mã xác thực hoặc URL callback (tab ${esc(orcaTabSession.terminalTitle)})</label>
+          <input
+            type="text"
+            id="orca-code-input"
+            class="text-input"
+            placeholder="https://antigravity.google/oauth-callback?code=…"
+            value="${esc(orcaCodeValue)}"
+            aria-invalid="${modalCodeError ? "true" : "false"}"
+          />
+          <span class="field__helper ${modalCodeError ? "field__helper--error" : ""}">
+            ${esc(modalCodeError || "Sau khi chọn tài khoản Google trên trình duyệt, dán mã/URL vào đây để gửi thẳng lên tab ORCA.")}
+          </span>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn" id="modal-close-secondary">Đóng</button>
+          <button type="button" class="btn btn--primary" id="orca-submit-code-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+            ${modalBusy ? "Đang gửi vào ORCA…" : "Gửi Auth lên tab ORCA"}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
   const native = state?.nativeLogin;
   const waiting = signInState.active;
   return `
     <div class="modal__head">
       <h2 class="modal__title">Thiết lập tài khoản Google</h2>
-      <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">✕</button>
+      <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
     </div>
     <div class="modal__body">
       ${
@@ -858,7 +932,6 @@ function renderModalContent(): string {
 function render() {
   if (!state) return;
 
-  // Preserve current tab scroll position before re-rendering DOM
   const existingContent = rootEl.querySelector<HTMLElement>(".content");
   if (existingContent) {
     tabScrollTop[activeTab] = existingContent.scrollTop;
@@ -896,20 +969,20 @@ function render() {
         </div>
         <div class="topbar__actions">
           <button type="button" class="icon-btn ${s.pinned ? "icon-btn--active" : ""}" data-action="toggle-pin" aria-pressed="${s.pinned}" aria-label="Ghim luôn nổi trên desktop" title="Ghim trên desktop">
-            ${s.pinned ? "Pinned" : "Pin"}
+            ${icon(s.pinned ? "pinned" : "pin")}
           </button>
-          <button type="button" class="icon-btn ${s.compactMode ? "icon-btn--active" : ""}" data-action="toggle-compact" aria-pressed="${s.compactMode}" aria-label="Chế độ gọn">
-            ${s.compactMode ? "Full" : "Compact"}
+          <button type="button" class="icon-btn ${s.compactMode ? "icon-btn--active" : ""}" data-action="toggle-compact" aria-pressed="${s.compactMode}" aria-label="Chuyển chế độ gọn / đầy đủ" title="${s.compactMode ? "Chế độ đầy đủ" : "Chế độ gọn"}">
+            ${icon(s.compactMode ? "maximize" : "layoutList")}
           </button>
-          <button type="button" class="icon-btn" data-action="refresh-active" ${state.refreshing ? 'data-state="loading" disabled' : ""} aria-label="Cập nhật ngay">↻</button>
-          <button type="button" class="icon-btn" data-action="hide-window" aria-label="Thu gọn xuống thanh menu">_</button>
+          <button type="button" class="icon-btn" data-action="refresh-active" ${state.refreshing ? 'data-state="loading" disabled' : ""} aria-label="Cập nhật ngay" title="Cập nhật ngay">${icon("refresh")}</button>
+          <button type="button" class="icon-btn" data-action="hide-window" aria-label="Thu gọn xuống thanh menu" title="Thu gọn">${icon("minus")}</button>
         </div>
       </header>
 
       <div class="tabs-bar">
         <div class="tablist" role="tablist" aria-label="Chế độ xem zSD">
           <button type="button" role="tab" class="tab" id="tab-quota" aria-selected="${activeTab === "quota"}" data-tab="quota">Quota (${state.accounts.length})</button>
-          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${hasCriticalStep ? " ●" : ""}</button>
+          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${hasCriticalStep ? " (!)" : ""}</button>
           <button type="button" role="tab" class="tab" id="tab-settings" aria-selected="${activeTab === "settings"}" data-tab="settings">Cài đặt</button>
         </div>
         <span class="tabs-bar__meta">${esc(syncLabel)}</span>
@@ -959,11 +1032,13 @@ function syncModal() {
 
   document.getElementById("modal-close-btn")?.addEventListener("click", () => {
     modalOpen = false;
+    orcaTabSession = null;
     syncModal();
   });
 
   document.getElementById("modal-close-secondary")?.addEventListener("click", () => {
     modalOpen = false;
+    orcaTabSession = null;
     syncModal();
   });
 
@@ -999,6 +1074,76 @@ function syncModal() {
         color: renameColor,
       });
       modalOpen = false;
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("orca-quick-switch-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("orca_quick_switch_tab", {
+        accountId: orcaTargetId,
+      });
+      modalOpen = false;
+      orcaTabSession = null;
+      tabScrollTop.quota = 0;
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("orca-logout-auth-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      orcaTabSession = await invoke<OrcaTabAuthSession>("orca_tab_logout_auth", {
+        accountId: orcaTargetId,
+      });
+      orcaCodeValue = "";
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  const orcaCodeInput = document.getElementById("orca-code-input") as HTMLInputElement | null;
+  orcaCodeInput?.addEventListener("input", () => {
+    orcaCodeValue = orcaCodeInput.value;
+    if (modalCodeError) modalCodeError = "";
+  });
+
+  document.getElementById("orca-submit-code-btn")?.addEventListener("click", async () => {
+    if (!orcaCodeValue.trim()) {
+      modalCodeError = "Vui lòng dán mã xác thực hoặc URL callback.";
+      syncModal();
+      return;
+    }
+    if (!orcaTabSession) return;
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("orca_tab_submit_code", {
+        terminalHandle: orcaTabSession.terminalHandle,
+        codeOrUrl: orcaCodeValue,
+      });
+      modalOpen = false;
+      orcaTabSession = null;
+      orcaCodeValue = "";
       render();
     } catch (err) {
       modalCodeError = String(err);
@@ -1248,15 +1393,17 @@ function bindEvents() {
               render();
             }
             break;
-          case "sync-orca":
-            if (el.dataset.email) {
-              syncingOrcaEmail = el.dataset.email;
-              render();
-              state = await invoke<DashboardState>("sync_account_to_orca", {
-                email: el.dataset.email,
-              });
-              syncingOrcaEmail = null;
-              render();
+          case "open-orca-quick":
+            if (el.dataset.id) {
+              modalMode = "orca";
+              orcaTargetId = el.dataset.id;
+              orcaTargetEmail = el.dataset.email || "";
+              orcaTargetLabel = el.dataset.label || "";
+              orcaTabSession = null;
+              orcaCodeValue = "";
+              modalCodeError = "";
+              modalOpen = true;
+              syncModal();
             }
             break;
           case "move-account":
@@ -1338,7 +1485,6 @@ function bindEvents() {
         }
       } catch (err) {
         switchingAccountId = null;
-        syncingOrcaEmail = null;
         showToast(String(err));
         render();
       }
@@ -1394,8 +1540,9 @@ async function boot() {
   window.setInterval(() => {
     document.querySelectorAll<HTMLElement>("[data-reset-iso]").forEach((el) => {
       const iso = el.dataset.resetIso || null;
-      if (iso) {
-        el.textContent = `↻ ${fmtResetCountdown(iso)}`;
+      const span = el.querySelector("span");
+      if (iso && span) {
+        span.textContent = fmtResetCountdown(iso);
       }
     });
   }, 30_000);
