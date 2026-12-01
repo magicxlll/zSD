@@ -1,0 +1,33 @@
+[package]
+name = "zsd"
+version = "0.1.0"
+description = "zSD — Lightweight multi-account quota and token monitor for Google Antigravity CLI, Claude Code, and ORCA"
+authors = ["vietph"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+notify = "6"
+dirs = "5"
+chrono = { version = "0.4", features = ["clock"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Security_Credentials", "Win32_Foundation"] }
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

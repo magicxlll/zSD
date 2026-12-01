@@ -1,0 +1,839 @@
+use chrono::{DateTime, Duration, Local, Utc};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::credentials::{claude_cli_dir, gemini_cli_dir, now_ms};
+use crate::models::{ModelTokenStat, SessionStat, TelemetrySummary};
+
+#[derive(Debug, Clone)]
+struct CachedTranscript {
+    mtime_secs: u64,
+    size_bytes: u64,
+    five_h_turns: u64,
+    five_h_in: u64,
+    five_h_cache: u64,
+    five_h_out: u64,
+    today_turns: u64,
+    today_in: u64,
+    today_cache: u64,
+    today_out: u64,
+    week_turns: u64,
+    week_in: u64,
+    week_cache: u64,
+    week_out: u64,
+    total_in: u64,
+    total_cache: u64,
+    total_out: u64,
+    total_turns: i64,
+    primary_model: String,
+    session_title: Option<String>,
+    last_ts: String,
+    by_model_week: HashMap<(String, String), (u64, u64, u64, u64)>, // (source, model) -> (turns, in, cache, out)
+}
+
+#[derive(Default)]
+pub struct TelemetryScanner {
+    cache: HashMap<PathBuf, CachedTranscript>,
+}
+
+pub fn format_model_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "—" || trimmed == "unknown" {
+        return "—".to_string();
+    }
+
+    // Preserve numeric version segments nicely: e.g. claude-opus-5-5 -> Claude Opus 5.5
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        if p.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Strip 8-digit YYYYMMDD date suffix in Claude model IDs if present
+        if p.len() == 8 && p.starts_with("20") && p.chars().all(|c| c.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        // Combine adjacent single/short numeric segments like "5", "5" -> "5.5"
+        if p.len() <= 2
+            && p.chars().all(|c| c.is_ascii_digit())
+            && i + 1 < parts.len()
+            && parts[i + 1].len() <= 2
+            && parts[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            tokens.push(format!("{}.{}", p, parts[i + 1]));
+            i += 2;
+            continue;
+        }
+        let formatted = match p.to_lowercase().as_str() {
+            "claude" => "Claude".to_string(),
+            "opus" => "Opus".to_string(),
+            "sonnet" => "Sonnet".to_string(),
+            "haiku" => "Haiku".to_string(),
+            "gemini" => "Gemini".to_string(),
+            "glm" => "GLM".to_string(),
+            "g1" => "G1".to_string(),
+            "agy" => "AGY".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        };
+        if !formatted.is_empty() {
+            tokens.push(formatted);
+        }
+        i += 1;
+    }
+
+    if tokens.is_empty() {
+        trimmed.to_string()
+    } else {
+        tokens.join(" ")
+    }
+}
+
+fn read_agy_active_model() -> Option<String> {
+    let path = gemini_cli_dir().ok()?.join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_claude_configured_model() -> Option<String> {
+    if let Ok(env_m) = std::env::var("ANTHROPIC_MODEL") {
+        let t = env_m.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let path = claude_cli_dir().ok()?.join("settings.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if let Some(env_m) = val
+        .get("env")
+        .and_then(|e| e.get("ANTHROPIC_MODEL"))
+        .and_then(|v| v.as_str())
+    {
+        let t = env_m.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    val.get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_claude_active_display(configured: Option<String>, observed_claude_models: &[(String, String)]) -> Option<String> {
+    let mut latest_model: Option<&str> = None;
+    let mut latest_ts = "";
+    for (ts, m) in observed_claude_models {
+        if m.starts_with("claude-") && ts.as_str() >= latest_ts {
+            latest_ts = ts.as_str();
+            latest_model = Some(m.as_str());
+        }
+    }
+
+    match configured {
+        Some(cfg) => {
+            let lower = cfg.to_lowercase();
+            // If settings.json stores an alias like "opus", "sonnet", or "haiku", resolve to actual concrete model observed in Claude Code logs
+            if matches!(lower.as_str(), "opus" | "sonnet" | "haiku" | "default") {
+                let matched = observed_claude_models
+                    .iter()
+                    .filter(|(_, m)| {
+                        if lower == "default" {
+                            m.starts_with("claude-")
+                        } else {
+                            m.to_lowercase().contains(&lower)
+                        }
+                    })
+                    .max_by(|a, b| a.0.cmp(&b.0))
+                    .map(|(_, m)| m.clone());
+                if let Some(concrete) = matched {
+                    Some(format!("{} ({})", concrete, cfg))
+                } else if let Some(m) = latest_model {
+                    Some(format!("{} ({})", m, cfg))
+                } else {
+                    Some(cfg)
+                }
+            } else {
+                Some(cfg)
+            }
+        }
+        None => latest_model.map(|m| m.to_string()),
+    }
+}
+
+impl TelemetryScanner {
+    pub fn scan(&mut self) -> TelemetrySummary {
+        let ts = now_ms();
+        let now_utc = Utc::now();
+        let today_local = Local::now().date_naive();
+        let five_h_cutoff = now_utc - Duration::hours(5);
+        let week_cutoff = now_utc - Duration::days(7);
+        let week_cutoff_epoch = week_cutoff.timestamp().max(0) as u64 - 86_400;
+
+        let mut db_rows: Vec<(String, String, String, i64, bool)> = Vec::new();
+        let mut active_sessions: u64 = 0;
+
+        let mut five_h_turns = 0u64;
+        let mut five_h_in = 0u64;
+        let mut five_h_cache = 0u64;
+        let mut five_h_out = 0u64;
+
+        let mut today_turns = 0u64;
+        let mut today_in = 0u64;
+        let mut today_cache = 0u64;
+        let mut today_out = 0u64;
+
+        let mut week_turns = 0u64;
+        let mut week_in = 0u64;
+        let mut week_cache = 0u64;
+        let mut week_out = 0u64;
+
+        let mut agg_models: HashMap<(String, String), (u64, u64, u64, u64)> = HashMap::new();
+        let mut per_conv_totals: HashMap<String, (u64, u64, u64, String)> = HashMap::new();
+        let mut claude_sessions: Vec<SessionStat> = Vec::new();
+        let mut observed_claude_models: Vec<(String, String)> = Vec::new();
+
+        // 1. Scan Antigravity CLI (~/.gemini/antigravity-cli)
+        if let Ok(cli_dir) = gemini_cli_dir() {
+            let summaries_db = cli_dir.join("conversation_summaries.db");
+            let brain_dir = cli_dir.join("brain");
+
+            if summaries_db.exists() {
+                if let Ok(conn) = Connection::open_with_flags(
+                    &summaries_db,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 150;");
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT conversation_id, title, last_modified_time, step_count, not_fully_idle
+                         FROM conversation_summaries
+                         ORDER BY last_modified_time DESC
+                         LIMIT 40",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |row| {
+                            let cid: String = row.get(0)?;
+                            let title: String = row.get(1)?;
+                            let modified: String = row.get(2)?;
+                            let steps: i64 = row.get(3)?;
+                            let busy_val: i64 = row.get(4).unwrap_or(0);
+                            Ok((cid, title, modified, steps, busy_val != 0))
+                        }) {
+                            for r in rows.flatten() {
+                                if r.4 {
+                                    active_sessions += 1;
+                                }
+                                db_rows.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if brain_dir.is_dir() {
+                if let Ok(entries) = fs::read_dir(&brain_dir) {
+                    for entry in entries.flatten() {
+                        let conv_id = entry.file_name().to_string_lossy().to_string();
+                        let transcript = entry
+                            .path()
+                            .join(".system_generated")
+                            .join("logs")
+                            .join("transcript.jsonl");
+                        if !transcript.is_file() {
+                            continue;
+                        }
+                        let Ok(meta) = fs::metadata(&transcript) else {
+                            continue;
+                        };
+                        let mtime_secs = meta_mtime_secs(&meta);
+                        let size_bytes = meta.len();
+                        if mtime_secs < week_cutoff_epoch {
+                            continue;
+                        }
+
+                        let parsed = if let Some(hit) = self
+                            .cache
+                            .get(&transcript)
+                            .filter(|c| c.mtime_secs == mtime_secs && c.size_bytes == size_bytes)
+                        {
+                            hit.clone()
+                        } else {
+                            let fresh = parse_agy_transcript(
+                                &transcript,
+                                mtime_secs,
+                                size_bytes,
+                                today_local,
+                                five_h_cutoff,
+                                week_cutoff,
+                            );
+                            self.cache.insert(transcript.clone(), fresh.clone());
+                            fresh
+                        };
+
+                        five_h_turns += parsed.five_h_turns;
+                        five_h_in += parsed.five_h_in;
+                        five_h_cache += parsed.five_h_cache;
+                        five_h_out += parsed.five_h_out;
+
+                        today_turns += parsed.today_turns;
+                        today_in += parsed.today_in;
+                        today_cache += parsed.today_cache;
+                        today_out += parsed.today_out;
+
+                        week_turns += parsed.week_turns;
+                        week_in += parsed.week_in;
+                        week_cache += parsed.week_cache;
+                        week_out += parsed.week_out;
+
+                        for (k, (t, i, c, o)) in &parsed.by_model_week {
+                            let slot = agg_models.entry(k.clone()).or_insert((0, 0, 0, 0));
+                            slot.0 += t;
+                            slot.1 += i;
+                            slot.2 += c;
+                            slot.3 += o;
+                        }
+
+                        per_conv_totals.insert(
+                            conv_id,
+                            (
+                                parsed.total_in,
+                                parsed.total_cache,
+                                parsed.total_out,
+                                parsed.primary_model,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Scan Claude Code sessions (~/.claude/projects/*/*.jsonl)
+        if let Ok(claude_dir) = claude_cli_dir() {
+            let projects_dir = claude_dir.join("projects");
+            if projects_dir.is_dir() {
+                if let Ok(proj_entries) = fs::read_dir(&projects_dir) {
+                    for proj_entry in proj_entries.flatten() {
+                        let proj_path = proj_entry.path();
+                        if !proj_path.is_dir() {
+                            continue;
+                        }
+                        let fallback_title = proj_entry
+                            .file_name()
+                            .to_string_lossy()
+                            .trim_start_matches('-')
+                            .replace('-', "/")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("Claude session")
+                            .to_string();
+
+                        if let Ok(files) = fs::read_dir(&proj_path) {
+                            for fentry in files.flatten() {
+                                let fpath = fentry.path();
+                                if fpath.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                                    continue;
+                                }
+                                let Ok(meta) = fs::metadata(&fpath) else {
+                                    continue;
+                                };
+                                let mtime_secs = meta_mtime_secs(&meta);
+                                let size_bytes = meta.len();
+                                // Keep slightly wider window for Claude Code active model resolution (30d)
+                                let month_cutoff = now_utc.timestamp().max(0) as u64 - 30 * 86_400;
+                                if mtime_secs < month_cutoff {
+                                    continue;
+                                }
+
+                                let parsed = if let Some(hit) = self
+                                    .cache
+                                    .get(&fpath)
+                                    .filter(|c| c.mtime_secs == mtime_secs && c.size_bytes == size_bytes)
+                                {
+                                    hit.clone()
+                                } else {
+                                    let fresh = parse_claude_jsonl(
+                                        &fpath,
+                                        mtime_secs,
+                                        size_bytes,
+                                        today_local,
+                                        five_h_cutoff,
+                                        week_cutoff,
+                                    );
+                                    self.cache.insert(fpath.clone(), fresh.clone());
+                                    fresh
+                                };
+
+                                if parsed.primary_model != "—" {
+                                    observed_claude_models.push((
+                                        parsed.last_ts.clone(),
+                                        parsed.primary_model.clone(),
+                                    ));
+                                }
+
+                                if mtime_secs >= week_cutoff_epoch {
+                                    five_h_turns += parsed.five_h_turns;
+                                    five_h_in += parsed.five_h_in;
+                                    five_h_cache += parsed.five_h_cache;
+                                    five_h_out += parsed.five_h_out;
+
+                                    today_turns += parsed.today_turns;
+                                    today_in += parsed.today_in;
+                                    today_cache += parsed.today_cache;
+                                    today_out += parsed.today_out;
+
+                                    week_turns += parsed.week_turns;
+                                    week_in += parsed.week_in;
+                                    week_cache += parsed.week_cache;
+                                    week_out += parsed.week_out;
+
+                                    for (k, (t, i, c, o)) in &parsed.by_model_week {
+                                        let slot = agg_models.entry(k.clone()).or_insert((0, 0, 0, 0));
+                                        slot.0 += t;
+                                        slot.1 += i;
+                                        slot.2 += c;
+                                        slot.3 += o;
+                                    }
+
+                                    if parsed.total_turns > 0 {
+                                        let cid = fpath
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("claude")
+                                            .to_string();
+                                        let title = parsed
+                                            .session_title
+                                            .clone()
+                                            .unwrap_or_else(|| fallback_title.clone());
+                                        claude_sessions.push(SessionStat {
+                                            conversation_id: cid,
+                                            title,
+                                            source: "claude-code".to_string(),
+                                            last_modified: parsed.last_ts.clone(),
+                                            step_count: parsed.total_turns,
+                                            is_busy: false,
+                                            input_tokens: parsed.total_in,
+                                            cache_read_tokens: parsed.total_cache,
+                                            output_tokens: parsed.total_out,
+                                            primary_model: parsed.primary_model.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let denom = (week_in + week_cache) as f64;
+        let cache_hit_pct = if denom > 0.0 {
+            ((week_cache as f64 / denom) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let mut models: Vec<ModelTokenStat> = agg_models
+            .into_iter()
+            .map(
+                |((source, model), (turns, input_tokens, cache_read_tokens, output_tokens))| {
+                    ModelTokenStat {
+                        display_name: format_model_display_name(&model),
+                        model,
+                        source,
+                        turns,
+                        input_tokens,
+                        cache_read_tokens,
+                        output_tokens,
+                    }
+                },
+            )
+            .collect();
+        models.sort_by(|a, b| {
+            (b.input_tokens + b.cache_read_tokens + b.output_tokens)
+                .cmp(&(a.input_tokens + a.cache_read_tokens + a.output_tokens))
+        });
+        models.truncate(12);
+
+        let mut recent_sessions: Vec<SessionStat> = db_rows
+            .into_iter()
+            .take(12)
+            .map(|(cid, title, last_modified, step_count, is_busy)| {
+                let (input_tokens, cache_read_tokens, output_tokens, primary_model) =
+                    per_conv_totals
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or((0, 0, 0, "—".to_string()));
+                SessionStat {
+                    conversation_id: cid,
+                    title: if title.trim().is_empty() {
+                        "Untitled session".to_string()
+                    } else {
+                        title
+                    },
+                    source: "agy-cli".to_string(),
+                    last_modified,
+                    step_count,
+                    is_busy,
+                    input_tokens,
+                    cache_read_tokens,
+                    output_tokens,
+                    primary_model,
+                }
+            })
+            .collect();
+        recent_sessions.extend(claude_sessions);
+        recent_sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        recent_sessions.truncate(10);
+
+        let claude_active_model =
+            resolve_claude_active_display(read_claude_configured_model(), &observed_claude_models);
+        let agy_active_model = read_agy_active_model();
+
+        TelemetrySummary {
+            scanned_at_ms: ts,
+            five_hour_turns: five_h_turns,
+            five_hour_input_tokens: five_h_in,
+            five_hour_cache_read_tokens: five_h_cache,
+            five_hour_output_tokens: five_h_out,
+            today_turns,
+            today_input_tokens: today_in,
+            today_cache_read_tokens: today_cache,
+            today_output_tokens: today_out,
+            week_turns,
+            week_input_tokens: week_in,
+            week_cache_read_tokens: week_cache,
+            week_output_tokens: week_out,
+            cache_hit_pct,
+            active_sessions,
+            claude_active_model,
+            agy_active_model,
+            models,
+            recent_sessions,
+        }
+    }
+}
+
+fn meta_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn empty_cached(mtime_secs: u64, size_bytes: u64) -> CachedTranscript {
+    CachedTranscript {
+        mtime_secs,
+        size_bytes,
+        five_h_turns: 0,
+        five_h_in: 0,
+        five_h_cache: 0,
+        five_h_out: 0,
+        today_turns: 0,
+        today_in: 0,
+        today_cache: 0,
+        today_out: 0,
+        week_turns: 0,
+        week_in: 0,
+        week_cache: 0,
+        week_out: 0,
+        total_in: 0,
+        total_cache: 0,
+        total_out: 0,
+        total_turns: 0,
+        primary_model: "—".to_string(),
+        session_title: None,
+        last_ts: String::new(),
+        by_model_week: HashMap::new(),
+    }
+}
+
+fn record_turn_buckets(
+    out: &mut CachedTranscript,
+    source: &str,
+    model: String,
+    in_tok: u64,
+    cache_tok: u64,
+    out_tok: u64,
+    ts_str: &str,
+    today_local: chrono::NaiveDate,
+    five_h_cutoff: DateTime<Utc>,
+    week_cutoff: DateTime<Utc>,
+) {
+    out.total_in += in_tok;
+    out.total_cache += cache_tok;
+    out.total_out += out_tok;
+    out.total_turns += 1;
+
+    if ts_str > out.last_ts.as_str() {
+        out.last_ts = ts_str.to_string();
+    }
+
+    if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+        let dt_utc = dt.with_timezone(&Utc);
+        let dt_local = dt.with_timezone(&Local);
+        if dt_utc >= five_h_cutoff {
+            out.five_h_turns += 1;
+            out.five_h_in += in_tok;
+            out.five_h_cache += cache_tok;
+            out.five_h_out += out_tok;
+        }
+        if dt_local.date_naive() == today_local {
+            out.today_turns += 1;
+            out.today_in += in_tok;
+            out.today_cache += cache_tok;
+            out.today_out += out_tok;
+        }
+        if dt_utc >= week_cutoff {
+            out.week_turns += 1;
+            out.week_in += in_tok;
+            out.week_cache += cache_tok;
+            out.week_out += out_tok;
+            let slot = out
+                .by_model_week
+                .entry((source.to_string(), model))
+                .or_insert((0, 0, 0, 0));
+            slot.0 += 1;
+            slot.1 += in_tok;
+            slot.2 += cache_tok;
+            slot.3 += out_tok;
+        }
+    }
+}
+
+fn parse_agy_transcript(
+    path: &Path,
+    mtime_secs: u64,
+    size_bytes: u64,
+    today_local: chrono::NaiveDate,
+    five_h_cutoff: DateTime<Utc>,
+    week_cutoff: DateTime<Utc>,
+) -> CachedTranscript {
+    let mut out = empty_cached(mtime_secs, size_bytes);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let reader = BufReader::new(file);
+    let mut last_model = String::new();
+
+    for line in reader.lines().map_while(Result::ok) {
+        if !line.contains("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if val.get("type").and_then(|t| t.as_str()) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+
+        let in_tok = val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_tok = val
+            .get("cache_read_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let out_tok = val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        if !model.is_empty() && model != "unknown" {
+            last_model = model.clone();
+        }
+
+        let ts_str = val.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        record_turn_buckets(
+            &mut out,
+            "agy-cli",
+            model,
+            in_tok,
+            cache_tok,
+            out_tok,
+            ts_str,
+            today_local,
+            five_h_cutoff,
+            week_cutoff,
+        );
+    }
+
+    if !last_model.is_empty() {
+        out.primary_model = last_model;
+    }
+    out
+}
+
+fn parse_claude_jsonl(
+    path: &Path,
+    mtime_secs: u64,
+    size_bytes: u64,
+    today_local: chrono::NaiveDate,
+    five_h_cutoff: DateTime<Utc>,
+    week_cutoff: DateTime<Utc>,
+) -> CachedTranscript {
+    let mut out = empty_cached(mtime_secs, size_bytes);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let reader = BufReader::new(file);
+    let mut last_model = String::new();
+
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some(cwd_idx) = line.find("\"cwd\"") {
+            if out.session_title.is_none() && cwd_idx < 1024 {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if let Some(cwd) = val.get("cwd").and_then(|v| v.as_str()) {
+                        if let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str()) {
+                            if !base.is_empty() {
+                                out.session_title = Some(base.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !line.contains("\"usage\"") || !line.contains("\"model\"") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if out.session_title.is_none() {
+            if let Some(cwd) = val.get("cwd").and_then(|v| v.as_str()) {
+                if let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str()) {
+                    if !base.is_empty() {
+                        out.session_title = Some(base.to_string());
+                    }
+                }
+            }
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        let Some(model_raw) = msg.get("model").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if model_raw.is_empty() || model_raw == "<synthetic>" || model_raw == "unknown" {
+            continue;
+        }
+        let Some(usage) = msg.get("usage") else {
+            continue;
+        };
+
+        let input_base = usage
+            .get("input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_create = usage
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let out_tok = usage
+            .get("output_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        last_model = model_raw.to_string();
+        let ts_str = val.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
+        record_turn_buckets(
+            &mut out,
+            "claude-code",
+            model_raw.to_string(),
+            input_base + cache_create,
+            cache_read,
+            out_tok,
+            ts_str,
+            today_local,
+            five_h_cutoff,
+            week_cutoff,
+        );
+    }
+
+    if !last_model.is_empty() {
+        out.primary_model = last_model;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn formats_claude_and_gemini_model_names() {
+        assert_eq!(format_model_display_name("claude-opus-5-5"), "Claude Opus 5.5");
+        assert_eq!(format_model_display_name("claude-sonnet-4-6-20260101"), "Claude Sonnet 4.6");
+        assert_eq!(format_model_display_name("gemini-4-hydrogen-high"), "Gemini 4 Hydrogen High");
+        assert_eq!(format_model_display_name("glm-5.2"), "GLM 5.2");
+    }
+
+    #[test]
+    fn resolves_claude_alias_to_observed_model() {
+        let observed = vec![
+            ("2026-11-25T10:00:00Z".to_string(), "claude-sonnet-5-5".to_string()),
+            ("2026-11-26T10:00:00Z".to_string(), "claude-opus-5-5".to_string()),
+        ];
+        let resolved = resolve_claude_active_display(Some("opus".to_string()), &observed);
+        assert_eq!(resolved.as_deref(), Some("claude-opus-5-5 (opus)"));
+    }
+
+    #[test]
+    fn parses_claude_code_jsonl_usage() {
+        let tmp = std::env::temp_dir().join(format!("zsd-claude-test-{}.jsonl", now_ms()));
+        let now_rfc = Utc::now().to_rfc3339();
+        let mut f = File::create(&tmp).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","cwd":"/tmp/zSD","timestamp":"{}","message":{{"model":"<synthetic>","usage":{{"input_tokens":999,"output_tokens":1}}}}}}"#,
+            now_rfc
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","cwd":"/tmp/zSD","timestamp":"{}","message":{{"model":"claude-opus-5-5","usage":{{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":200,"output_tokens":40}}}}}}"#,
+            now_rfc
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let parsed = parse_claude_jsonl(
+            &tmp,
+            100,
+            100,
+            Local::now().date_naive(),
+            now - Duration::hours(5),
+            now - Duration::days(7),
+        );
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(parsed.primary_model, "claude-opus-5-5");
+        assert_eq!(parsed.five_h_turns, 1);
+        assert_eq!(parsed.five_h_in, 150);
+        assert_eq!(parsed.five_h_cache, 200);
+        assert_eq!(parsed.five_h_out, 40);
+        assert_eq!(parsed.session_title.as_deref(), Some("zSD"));
+    }
+}

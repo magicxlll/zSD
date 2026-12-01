@@ -1,0 +1,1404 @@
+import "@fontsource/ibm-plex-sans/400.css";
+import "@fontsource/ibm-plex-sans/500.css";
+import "@fontsource/ibm-plex-sans/600.css";
+import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/500.css";
+import "@fontsource/instrument-serif/400.css";
+import "../tokens.css";
+import "./styles/app.css";
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  AccountColorId,
+  AccountSummary,
+  DashboardState,
+  QuotaBucket,
+  SessionStat,
+  SignInFlowState,
+  ToneId,
+} from "./types";
+
+type TabId = "quota" | "tokens" | "settings";
+
+const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
+  { id: "technical", name: "Technical", desc: "Midnight slate · Signal cobalt" },
+  { id: "austere", name: "Austere", desc: "Warm carbon · Static 0ms" },
+  { id: "utilitarian", name: "Utilitarian", desc: "Emerald charcoal · High density" },
+  { id: "luxury", name: "Luxury", desc: "Night Foundry · Molten brass" },
+];
+
+const ACCOUNT_COLORS: { id: AccountColorId; label: string }[] = [
+  { id: "cobalt", label: "Cobalt" },
+  { id: "emerald", label: "Emerald" },
+  { id: "amber", label: "Amber" },
+  { id: "violet", label: "Violet" },
+  { id: "coral", label: "Coral" },
+  { id: "cyan", label: "Cyan" },
+  { id: "magenta", label: "Magenta" },
+  { id: "lime", label: "Lime" },
+];
+
+const FONT_SCALE_PRESETS = [
+  { value: 0.9, label: "90%" },
+  { value: 1.0, label: "100%" },
+  { value: 1.15, label: "115%" },
+  { value: 1.3, label: "130%" },
+  { value: 1.45, label: "145%" },
+];
+
+let state: DashboardState | null = null;
+let signInState: SignInFlowState = { active: false, phase: "idle", authUrl: null, message: null };
+let activeTab: TabId = "quota";
+let toastMessage: string | null = null;
+let toastTimer: number | null = null;
+let switchingAccountId: string | null = null;
+let syncingOrcaEmail: string | null = null;
+let isDraggingAccount = false;
+let pendingState: DashboardState | null = null;
+const tabScrollTop: Record<TabId, number> = { quota: 0, tokens: 0, settings: 0 };
+let modalOpen = false;
+let modalMode: "add" | "rename" = "add";
+let renameTargetId = "";
+let renameValue = "";
+let renameColor: AccountColorId = "cobalt";
+let modalCodeValue = "";
+let modalCodeError = "";
+let modalBusy = false;
+
+const rootEl = document.getElementById("app") as HTMLDivElement;
+
+function esc(raw: unknown): string {
+  return String(raw ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function fmtTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function fmtResetCountdown(iso: string | null): string {
+  if (!iso) return "—";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "—";
+  const diffSec = Math.floor((ms - Date.now()) / 1000);
+  if (diffSec <= 0) return "Reset now";
+  const d = Math.floor(diffSec / 86400);
+  const h = Math.floor((diffSec % 86400) / 3600);
+  const m = Math.floor((diffSec % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function fmtAge(ms: number): string {
+  if (!ms) return "chưa đồng bộ";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 10) return "vừa xong";
+  if (sec < 60) return `${sec}s trước`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m trước`;
+  return `${Math.floor(min / 60)}h trước`;
+}
+
+function shortGroupLabel(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.includes("gemini")) return "Gemini";
+  if (lower.includes("claude") || lower.includes("3p") || lower.includes("anthropic")) {
+    return "Claude / 3P";
+  }
+  return name;
+}
+
+function shortBucketWindow(b: QuotaBucket): string {
+  if (b.window === "5h") return "5H";
+  if (b.window === "weekly") return "7D";
+  return b.window.toUpperCase();
+}
+
+function getAccountColorCss(colorId: string | undefined): string {
+  const valid = ACCOUNT_COLORS.some((c) => c.id === colorId);
+  return `var(--acc-${valid ? colorId : "cobalt"})`;
+}
+
+function getQuotaColorCss(groupName: string, bucket: QuotaBucket, rowIndex: number): string {
+  const g = groupName.toLowerCase();
+  const win = bucket.window.toLowerCase();
+  const bid = bucket.id.toLowerCase();
+  const is5h = win === "5h" || bid.includes("5h");
+  const is7d = win === "weekly" || bid.includes("week") || bid.includes("7d");
+
+  if (g.includes("gemini") || bid.includes("gemini")) {
+    return is5h ? "var(--quota-gem-5h)" : "var(--quota-gem-7d)";
+  }
+  if (g.includes("claude") || g.includes("3p") || g.includes("anthropic") || bid.includes("claude")) {
+    return is5h ? "var(--quota-cld-5h)" : "var(--quota-cld-7d)";
+  }
+  if (is5h) return "var(--quota-other-1)";
+  if (is7d) return "var(--quota-other-2)";
+  return rowIndex % 2 === 0 ? "var(--quota-other-1)" : "var(--quota-other-2)";
+}
+
+function pctAlertLevel(pct: number): "ok" | "warn" | "danger" {
+  if (pct <= 15) return "danger";
+  if (pct <= 35) return "warn";
+  return "ok";
+}
+
+function getSessionStepBeacon(s: SessionStat, limit: number): {
+  level: "ok" | "warn" | "danger";
+  text: string;
+} {
+  const warnAt = Math.round(limit * 0.65);
+  if (s.stepCount >= limit) {
+    return { level: "danger", text: "Quá tải — nên mở phiên mới" };
+  }
+  if (s.stepCount >= warnAt) {
+    return { level: "warn", text: "Sắp đầy — nên /compact" };
+  }
+  return { level: "ok", text: "Tối ưu" };
+}
+
+function computeQuotaTokenEstimate(acc: AccountSummary, b: QuotaBucket): string {
+  if (!state || !acc.isActive) return "";
+  const t = state.telemetry;
+  const is5h = b.window.toLowerCase() === "5h";
+  const isWeekly = b.window.toLowerCase() === "weekly";
+  if (!is5h && !isWeekly) return "";
+
+  const windowTokens = is5h
+    ? t.fiveHourInputTokens + t.fiveHourCacheReadTokens + t.fiveHourOutputTokens
+    : t.weekInputTokens + t.weekCacheReadTokens + t.weekOutputTokens;
+  const windowLabel = is5h ? "5h" : "7d";
+  const usedFraction = Math.max(0, 1 - b.remainingFraction);
+
+  if (windowTokens > 0 && usedFraction >= 0.02) {
+    const estTotal = windowTokens / usedFraction;
+    const estRemaining = estTotal * b.remainingFraction;
+    return `~Còn ${fmtTokens(estRemaining)} / ~${fmtTokens(estTotal)} tok · Đã dùng ${windowLabel}: ${fmtTokens(windowTokens)}`;
+  }
+  if (windowTokens > 0) {
+    return `Đã dùng ${windowLabel}: ${fmtTokens(windowTokens)} tok · API chỉ trả %`;
+  }
+  return `Chưa có turn cục bộ trong ${windowLabel}`;
+}
+
+function showToast(msg: string) {
+  toastMessage = msg;
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastMessage = null;
+    renderToast();
+  }, 5000);
+  renderToast();
+}
+
+function renderToast() {
+  const slot = document.getElementById("toast-slot");
+  if (!slot) return;
+  if (!toastMessage) {
+    slot.innerHTML = "";
+    return;
+  }
+  slot.innerHTML = `<div class="toast" role="alert"><span>Lỗi: ${esc(toastMessage)}</span><button type="button" class="icon-btn" id="toast-close" aria-label="Đóng thông báo">✕</button></div>`;
+  document.getElementById("toast-close")?.addEventListener("click", () => {
+    toastMessage = null;
+    renderToast();
+  });
+}
+
+function applyAppearance(tone: ToneId, fontScale: number) {
+  document.documentElement.setAttribute("data-tone", tone);
+  const clamped = Math.min(1.6, Math.max(0.85, Number(fontScale) || 1.0));
+  document.documentElement.style.setProperty("--ui-scale", String(clamped));
+}
+
+function sortActiveFirst(accounts: AccountSummary[]): AccountSummary[] {
+  const active = accounts.filter((a) => a.isActive);
+  const rest = accounts.filter((a) => !a.isActive);
+  return [...active, ...rest];
+}
+
+function getOrcaResolvedEmail(): { email: string | null; mode: "active" | "selected" | "system" | "none" } {
+  if (!state) return { email: null, mode: "none" };
+  const o = state.orcaStatus;
+  if (o.antigravityActiveEmail) return { email: o.antigravityActiveEmail, mode: "active" };
+  if (o.antigravitySelectedEmail) return { email: o.antigravitySelectedEmail, mode: "selected" };
+  if (o.antigravitySystemEmail) return { email: o.antigravitySystemEmail, mode: "system" };
+  const sysActive = state.accounts.find((a) => a.isActive)?.email || state.nativeLogin.email;
+  if (o.connected && sysActive) return { email: sysActive, mode: "system" };
+  return { email: null, mode: "none" };
+}
+
+function renderOrcaBanner(): string {
+  if (!state || (!state.orcaDetected && !state.orcaStatus.connected)) return "";
+  const o = state.orcaStatus;
+  const resolved = getOrcaResolvedEmail();
+  const modeLabel =
+    resolved.mode === "active"
+      ? "ORCA đang chạy"
+      : resolved.mode === "selected"
+        ? "ORCA đã chọn"
+        : resolved.mode === "system"
+          ? "ORCA theo hệ thống"
+          : o.connected
+            ? "ORCA đã kết nối"
+            : "Phát hiện ORCA";
+  const matchedAcc = resolved.email
+    ? state.accounts.find((a) => a.email.toLowerCase() === resolved.email!.toLowerCase())
+    : null;
+  const accDot = matchedAcc
+    ? `<span class="acc-dot" style="--acc-color: ${getAccountColorCss(matchedAcc.color)}" aria-hidden="true"></span>`
+    : `<span class="beacon ${o.connected ? "beacon--ok" : "beacon--warn"}" aria-hidden="true"></span>`;
+
+  return `
+    <div class="orca-banner">
+      <div class="orca-banner__left">
+        ${accDot}
+        <span>${esc(modeLabel)}:</span>
+        <span class="orca-banner__email">${esc(resolved.email || "Chưa gán tài khoản")}</span>
+      </div>
+      <span class="pill ${o.connected ? "pill--orca" : ""}">${o.connected ? "ORCA Live" : "ORCA CLI"}</span>
+    </div>
+  `;
+}
+
+function renderQuotaCard(acc: AccountSummary): string {
+  const quota = acc.lastQuota;
+  const accColor = getAccountColorCss(acc.color);
+  let bodyHtml = "";
+
+  if (!quota) {
+    bodyHtml = `<p class="quota-note">Chưa lấy dữ liệu quota. Nhấn Sync để cập nhật.</p>`;
+  } else if (quota.status === "error") {
+    bodyHtml = `<p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Không thể đọc /usage")}</p>`;
+  } else if (quota.groups.length === 0) {
+    bodyHtml = `<p class="quota-note">Không có nhóm quota nào được trả về.</p>`;
+  } else {
+    let rowIdx = 0;
+    const rows = quota.groups
+      .flatMap((g) =>
+        g.buckets.map((b) => {
+          const qColor = getQuotaColorCss(g.name, b, rowIdx++);
+          const pct = Math.max(0, Math.min(100, Math.round(b.remainingPct)));
+          const level = pctAlertLevel(pct);
+          const pctCls = level === "ok" ? "" : `quota-row__pct--${level}`;
+          const alertPill =
+            level === "danger"
+              ? `<span class="pill pill--danger">Cạn</span>`
+              : level === "warn"
+                ? `<span class="pill pill--warn">Thấp</span>`
+                : "";
+          const resetLabel = fmtResetCountdown(b.resetTime);
+          const estLine = computeQuotaTokenEstimate(acc, b);
+          const groupTitle = g.description ? `title="${esc(g.description)}"` : "";
+
+          return `
+            <div class="quota-row" style="--quota-color: ${qColor}">
+              <div class="quota-row__label" ${groupTitle}>
+                <span class="quota-dot" aria-hidden="true"></span>
+                <span class="quota-row__pool">${esc(shortGroupLabel(g.name))}</span>
+                <span class="quota-row__window">${esc(shortBucketWindow(b))}</span>
+                ${alertPill}
+              </div>
+              <div class="quota-row__metrics">
+                <span class="quota-row__reset" data-reset-iso="${esc(b.resetTime || "")}">↻ ${esc(resetLabel)}</span>
+                <span class="quota-row__pct ${pctCls}">${pct}%</span>
+              </div>
+              <progress class="quota-bar" value="${pct}" max="100" aria-label="${esc(g.name)} ${esc(b.name)}"></progress>
+              ${estLine ? `<div class="quota-row__sub"><span>${esc(estLine)}</span></div>` : ""}
+            </div>
+          `;
+        })
+      )
+      .join("");
+    bodyHtml = `<div class="quota-list">${rows}</div>`;
+  }
+
+  const isSwitching = switchingAccountId === acc.id;
+  const switchBtn = acc.isActive
+    ? `<span class="pill pill--active">📌 Active</span>`
+    : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}" ${isSwitching ? 'data-state="loading" disabled' : ""}>${isSwitching ? "Đang đổi…" : "Dùng TK này"}</button>`;
+
+  const orcaResolved = getOrcaResolvedEmail();
+  const isOrcaDirect =
+    (orcaResolved.mode === "active" || orcaResolved.mode === "selected") &&
+    orcaResolved.email?.toLowerCase() === acc.email.toLowerCase();
+  const isOrcaSystem =
+    orcaResolved.mode === "system" &&
+    orcaResolved.email?.toLowerCase() === acc.email.toLowerCase();
+  const knownInOrca =
+    state?.orcaStatus.knownAntigravityEmails.some(
+      (e) => e.toLowerCase() === acc.email.toLowerCase()
+    ) ?? false;
+
+  const orcaPill = isOrcaDirect
+    ? `<span class="pill pill--orca" title="Tài khoản đang chọn/chạy trên ORCA">⚡ ORCA</span>`
+    : isOrcaSystem
+      ? `<span class="pill pill--orca" title="ORCA đang dùng tài khoản agy hệ thống này">ORCA · Sys</span>`
+      : knownInOrca
+        ? `<button type="button" class="btn" data-action="sync-orca" data-email="${esc(acc.email)}" ${syncingOrcaEmail === acc.email ? 'data-state="loading" disabled' : ""} title="Chọn tài khoản này làm mặc định chạy trên ORCA">${syncingOrcaEmail === acc.email ? "Đang gửi…" : "Gửi ORCA"}</button>`
+        : "";
+
+  const dragBtn = acc.isActive
+    ? `<span class="drag-handle" title="Tài khoản Active luôn ghim ở đầu bảng" aria-hidden="true">📌</span>`
+    : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả sắp xếp ${esc(acc.label)}" title="Kéo để đổi vị trí">⋮⋮</button>`;
+
+  return `
+    <article
+      class="account-card ${acc.isActive ? "account-card--active" : ""}"
+      style="--acc-color: ${accColor}"
+      ${acc.isActive ? "" : `data-reorder-item="quota-card" data-account-id="${esc(acc.id)}"`}
+    >
+      <div class="account-card__head">
+        <div class="account-card__left">
+          ${dragBtn}
+          <span class="acc-dot" aria-hidden="true"></span>
+          <div class="account-card__id">
+            <div class="account-card__name-row">
+              <span class="account-card__label">${esc(acc.label)}</span>
+              ${orcaPill}
+            </div>
+            <span class="account-card__email">${esc(acc.email)}</span>
+          </div>
+        </div>
+        <div class="account-card__actions">
+          ${switchBtn}
+          <button type="button" class="icon-btn" data-action="refresh-one" data-id="${esc(acc.id)}" aria-label="Cập nhật ${esc(acc.label)}" ${state?.refreshing ? "disabled" : ""}>↻</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    </article>
+  `;
+}
+
+function renderCompactQuotaView(accounts: AccountSummary[]): string {
+  if (accounts.length === 0) {
+    return renderEmptyAccounts();
+  }
+  const ordered = sortActiveFirst(accounts);
+  const orcaResolved = getOrcaResolvedEmail();
+  const rows = ordered
+    .map((acc) => {
+      const accColor = getAccountColorCss(acc.color);
+      const isOrcaHere = orcaResolved.email?.toLowerCase() === acc.email.toLowerCase();
+      let rowIdx = 0;
+      const chips =
+        acc.lastQuota?.groups.flatMap((g) =>
+          g.buckets.map((b) => {
+            const qColor = getQuotaColorCss(g.name, b, rowIdx++);
+            const tag = `${shortGroupLabel(g.name).slice(0, 3)} ${shortBucketWindow(b)}`;
+            return `<span class="quota-chip" style="--quota-color: ${qColor}">${esc(tag)} ${Math.round(b.remainingPct)}%</span>`;
+          })
+        ) ?? [];
+      const nextIso = acc.lastQuota?.groups[0]?.buckets[0]?.resetTime ?? null;
+      const resetTxt = nextIso ? `<span class="quota-row__reset" data-reset-iso="${esc(nextIso)}">↻ ${esc(fmtResetCountdown(nextIso))}</span>` : "";
+
+      return `
+        <div
+          class="compact-row ${acc.isActive ? "compact-row--active" : ""}"
+          style="--acc-color: ${accColor}"
+          ${acc.isActive ? "" : `data-reorder-item="compact-row" data-account-id="${esc(acc.id)}"`}
+        >
+          ${acc.isActive ? `<span class="drag-handle" aria-hidden="true">📌</span>` : `<button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(acc.label)}">⋮⋮</button>`}
+          <span class="compact-row__name"><span class="acc-dot" aria-hidden="true"></span>${esc(acc.label)}${isOrcaHere ? " ⚡" : ""}</span>
+          <span class="compact-row__pools">${chips.length > 0 ? chips.join("") : acc.lastQuota?.status === "error" ? "Lỗi" : "—"}${resetTxt}</span>
+          ${
+            acc.isActive
+              ? `<span class="pill pill--active">On</span>`
+              : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}">Dùng</button>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+  return `<div class="compact-grid" data-reorder-container="compact">${renderOrcaBanner()}${rows}</div>`;
+}
+
+function renderEmptyAccounts(): string {
+  const native = state?.nativeLogin;
+  return `
+    <section class="empty-state">
+      <h2 class="empty-state__title">Chưa có tài khoản trong Vault</h2>
+      <p class="empty-state__desc">
+        ${
+          native?.signedIn
+            ? `Phát hiện phiên <code>agy</code> hiện tại (${esc(native.email || "đã đăng nhập")}). Lưu vào Vault trong 1 lần đầu để theo dõi đa tài khoản.`
+            : "Đăng nhập Google qua `agy` để bắt đầu theo dõi dung lượng và thời gian reset."
+        }
+      </p>
+      <div class="row-actions">
+        ${
+          native?.signedIn
+            ? `<button type="button" class="btn btn--primary" data-action="capture-current">Lưu tài khoản hiện tại</button>`
+            : ""
+        }
+        <button type="button" class="btn" data-action="open-add-dialog">+ Thêm tài khoản Google</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderQuotaPanel(): string {
+  if (!state) return `<p class="quota-note">Đang tải…</p>`;
+  if (state.settings.compactMode) {
+    return renderCompactQuotaView(state.accounts);
+  }
+  if (state.accounts.length === 0) {
+    return renderEmptyAccounts();
+  }
+  const ordered = sortActiveFirst(state.accounts);
+  const cards = ordered.map(renderQuotaCard).join("");
+  return `
+    <div class="panel-stack" data-reorder-container="quota">
+      ${renderOrcaBanner()}
+      ${cards}
+      <div class="row-between">
+        <button type="button" class="btn" data-action="open-add-dialog">+ Thêm tài khoản</button>
+        <button type="button" class="btn" data-action="refresh-all" ${state.refreshing ? 'data-state="loading" disabled' : ""}>${state.refreshing ? "Đang đồng bộ…" : "↻ Đồng bộ tất cả"}</button>
+      </div>
+      <p class="quota-note">*API Google Antigravity chỉ cấp % còn lại; hạn mức token tổng (~) là ước lượng động từ log cục bộ.</p>
+    </div>
+  `;
+}
+
+function renderTokensPanel(): string {
+  if (!state) return "";
+  const t = state.telemetry;
+  const stepLimit = state.settings.sessionStepLimit || 800;
+  const fiveHTotal = t.fiveHourInputTokens + t.fiveHourCacheReadTokens + t.fiveHourOutputTokens;
+  const weekTotal = t.weekInputTokens + t.weekCacheReadTokens + t.weekOutputTokens;
+
+  const modelRows =
+    t.models.length > 0
+      ? t.models
+          .map((m) => {
+            const srcBadge =
+              m.source === "claude-code"
+                ? `<span class="pill pill--source pill--claude">Claude</span>`
+                : `<span class="pill pill--source pill--agy">AGY</span>`;
+            const title = m.displayName || m.model;
+            return `
+              <tr>
+                <td>
+                  <div class="row-actions row-actions--tight">
+                    ${srcBadge}
+                    <span>${esc(title)}</span>
+                  </div>
+                  <span class="model-sub-id">${esc(m.model)}</span>
+                </td>
+                <td class="num">${m.turns}</td>
+                <td class="num">${fmtTokens(m.inputTokens)}</td>
+                <td class="num">${fmtTokens(m.cacheReadTokens)}</td>
+                <td class="num">${fmtTokens(m.outputTokens)}</td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="5" class="quota-note">Chưa có dữ liệu model trong 7 ngày gần đây.</td></tr>`;
+
+  let highStepCount = 0;
+  const sessionRows =
+    t.recentSessions.length > 0
+      ? t.recentSessions
+          .map((s) => {
+            const beacon = getSessionStepBeacon(s, stepLimit);
+            if (beacon.level !== "ok") highStepCount++;
+            const srcTag = s.source === "claude-code" ? "Claude" : "AGY";
+            const modelInfo = s.primaryModel && s.primaryModel !== "—" ? ` · ${s.primaryModel}` : "";
+            return `
+              <tr>
+                <td>
+                  <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "● " : ""}${esc(s.title)}</div>
+                  <span class="model-sub-id">${esc(srcTag + modelInfo)}</span>
+                </td>
+                <td class="num">
+                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit})">
+                    <span class="beacon beacon--${beacon.level}" aria-label="${esc(beacon.text)}"></span>
+                    <span>${s.stepCount}</span>
+                  </span>
+                </td>
+                <td class="num">${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}</td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="3" class="quota-note">Chưa ghi nhận phiên chạy nào trong ~/.gemini/antigravity-cli hoặc ~/.claude.</td></tr>`;
+
+  const stepSummaryBadge =
+    highStepCount > 0
+      ? `<span class="pill pill--warn">⚠ ${highStepCount} phiên gần/vượt ${stepLimit} step</span>`
+      : `<span class="pill pill--active">● Step tối ưu (&lt;${stepLimit})</span>`;
+
+  return `
+    <div class="panel-stack">
+      <div class="model-strip">
+        <div class="model-chip">
+          <span class="model-chip__k">Claude Code Model</span>
+          <span class="model-chip__v" title="${esc(t.claudeActiveModel || "—")}">${esc(t.claudeActiveModel || "Chưa thiết lập")}</span>
+        </div>
+        <div class="model-chip">
+          <span class="model-chip__k">AGY CLI Model</span>
+          <span class="model-chip__v" title="${esc(t.agyActiveModel || "—")}">${esc(t.agyActiveModel || "Chưa thiết lập")}</span>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-cell">
+          <span class="kpi-cell__label">Cửa sổ 5 Giờ</span>
+          <span class="kpi-cell__val">${fmtTokens(fiveHTotal)}</span>
+          <span class="kpi-cell__sub">${t.fiveHourTurns} turns</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-cell__label">Cửa sổ 7 Ngày</span>
+          <span class="kpi-cell__val">${fmtTokens(weekTotal)}</span>
+          <span class="kpi-cell__sub">${t.weekTurns} turns</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-cell__label">Cache Hit</span>
+          <span class="kpi-cell__val">${t.cacheHitPct.toFixed(1)}%</span>
+          <span class="kpi-cell__sub">${t.activeSessions} active</span>
+        </div>
+      </div>
+
+      <section class="section-block">
+        <h2 class="section-block__title">Phân bổ theo model (7 ngày)</h2>
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th class="num">Turns</th>
+              <th class="num">In</th>
+              <th class="num">Cache</th>
+              <th class="num">Out</th>
+            </tr>
+          </thead>
+          <tbody>${modelRows}</tbody>
+        </table>
+      </section>
+
+      <section class="section-block">
+        <div class="row-between">
+          <h2 class="section-block__title">Phiên gần đây (Đèn hiệu Step)</h2>
+          ${stepSummaryBadge}
+        </div>
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>Phiên</th>
+              <th class="num">Steps</th>
+              <th class="num">Tokens</th>
+            </tr>
+          </thead>
+          <tbody>${sessionRows}</tbody>
+        </table>
+      </section>
+    </div>
+  `;
+}
+
+function renderSettingsPanel(): string {
+  if (!state) return "";
+  const s = state.settings;
+  const tones = TONE_OPTIONS.map(
+    (t) => `
+      <button type="button" class="tone-option" data-action="set-tone" data-tone-id="${t.id}" aria-pressed="${s.tone === t.id ? "true" : "false"}">
+        <span class="tone-option__name">${esc(t.name)}</span>
+        <span class="tone-option__desc">${esc(t.desc)}</span>
+      </button>
+    `
+  ).join("");
+
+  const scaleButtons = FONT_SCALE_PRESETS.map((p) => {
+    const active = Math.abs((s.fontScale || 1.0) - p.value) < 0.03;
+    return `<button type="button" class="btn ${active ? "btn--active" : ""}" data-action="set-font-scale" data-scale="${p.value}" aria-pressed="${active}">${p.label}</button>`;
+  }).join("");
+
+  const accountRows = state.accounts
+    .map((a, idx) => {
+      const accColor = getAccountColorCss(a.color);
+      return `
+        <div
+          class="setting-row setting-account-row"
+          style="--acc-color: ${accColor}"
+          data-reorder-item="setting-row"
+          data-account-id="${esc(a.id)}"
+        >
+          <div class="account-card__left">
+            <button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(a.label)}">⋮⋮</button>
+            <span class="acc-dot" aria-hidden="true"></span>
+            <div class="setting-row__info">
+              <span class="setting-row__label">${esc(a.label)} ${a.isActive ? "(Active)" : ""}</span>
+              <span class="setting-row__hint">${esc(a.email)}</span>
+            </div>
+          </div>
+          <div class="row-actions row-actions--tight">
+            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="up" aria-label="Lên" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="icon-btn" data-action="move-account" data-id="${esc(a.id)}" data-dir="down" aria-label="Xuống" ${idx === state!.accounts.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="btn" data-action="rename-account" data-id="${esc(a.id)}" data-current="${esc(a.label)}" data-color="${esc(a.color || "cobalt")}">Sửa</button>
+            <button type="button" class="btn btn--danger" data-action="remove-account" data-id="${esc(a.id)}">Xoá</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="panel-stack">
+      <section class="section-block">
+        <h2 class="section-block__title">Hiển thị & Kích cỡ chữ</h2>
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Kích cỡ chữ giao diện (${Math.round((s.fontScale || 1.0) * 100)}%)</span>
+            <span class="setting-row__hint">Tăng độ lớn toàn bộ bảng quota, model và thông số</span>
+          </div>
+          <div class="scale-group">
+            ${scaleButtons}
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Ngưỡng cảnh báo Step tối ưu / phiên</span>
+            <span class="setting-row__hint">Vàng ở 65%, Đỏ nhấp nháy ở 100%</span>
+          </div>
+          <select class="select-input" id="step-limit-select" aria-label="Ngưỡng cảnh báo Step">
+            <option value="600" ${s.sessionStepLimit === 600 ? "selected" : ""}>600 steps</option>
+            <option value="800" ${s.sessionStepLimit === 800 ? "selected" : ""}>800 steps (Khuyên dùng)</option>
+            <option value="1200" ${s.sessionStepLimit === 1200 ? "selected" : ""}>1.200 steps</option>
+            <option value="1600" ${s.sessionStepLimit === 1600 ? "selected" : ""}>1.600 steps</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <h2 class="section-block__title">Tone giao diện (Dark)</h2>
+        <div class="tone-grid">${tones}</div>
+      </section>
+
+      <section class="section-block">
+        <h2 class="section-block__title">ORCA & Đồng bộ thời gian thực</h2>
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">StatusLine trong terminal ORCA</span>
+            <span class="setting-row__hint">Hiển thị % quota & tài khoản ngay dưới footer của <code>agy</code></span>
+          </div>
+          <button type="button" class="btn ${s.orcaStatuslineEnabled ? "btn--active" : ""}" data-action="toggle-statusline" aria-pressed="${s.orcaStatuslineEnabled}">
+            ${s.orcaStatuslineEnabled ? "Đang bật" : "Đang tắt"}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Đồng bộ chuyển tài khoản sang ORCA</span>
+            <span class="setting-row__hint">Tự gọi <code>orca account select</code> khi bấm đổi tài khoản trong zSD</span>
+          </div>
+          <button type="button" class="btn ${s.syncOrcaOnSwitch ? "btn--active" : ""}" data-action="toggle-sync-orca" aria-pressed="${s.syncOrcaOnSwitch}">
+            ${s.syncOrcaOnSwitch ? "Bật" : "Tắt"}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Tự đồng bộ sau mỗi turn</span>
+            <span class="setting-row__hint">Theo dõi local SQLite và chạy <code>agy /usage</code> khi turn vừa xong</span>
+          </div>
+          <button type="button" class="btn ${s.autoRefreshOnTurn ? "btn--active" : ""}" data-action="toggle-autoturn" aria-pressed="${s.autoRefreshOnTurn}">
+            ${s.autoRefreshOnTurn ? "Bật" : "Tắt"}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Chu kỳ sync tài khoản nền</span>
+            <span class="setting-row__hint">Giãn cách an toàn tránh bị Google gắn cờ</span>
+          </div>
+          <select class="select-input" id="inactive-interval-select" aria-label="Chu kỳ sync tài khoản nền">
+            <option value="10" ${s.inactiveSyncMinutes === 10 ? "selected" : ""}>10 phút</option>
+            <option value="15" ${s.inactiveSyncMinutes === 15 ? "selected" : ""}>15 phút (Khuyên dùng)</option>
+            <option value="30" ${s.inactiveSyncMinutes === 30 ? "selected" : ""}>30 phút</option>
+            <option value="60" ${s.inactiveSyncMinutes === 60 ? "selected" : ""}>60 phút</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="section-block" data-reorder-container="settings">
+        <div class="row-between">
+          <h2 class="section-block__title">Quản lý & Sắp xếp tài khoản (${state.accounts.length})</h2>
+          <button type="button" class="btn" data-action="open-add-dialog">+ Thêm</button>
+        </div>
+        ${accountRows || `<p class="quota-note">Chưa có tài khoản đã lưu.</p>`}
+      </section>
+
+      <div class="row-between">
+        <button type="button" class="btn" data-action="capture-current">Lưu login agy hiện tại</button>
+        <button type="button" class="btn btn--danger" data-action="quit-app">Thoát hẳn app</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderModalContent(): string {
+  if (modalMode === "rename") {
+    const swatches = ACCOUNT_COLORS.map(
+      (c) => `
+        <button
+          type="button"
+          class="swatch-btn"
+          style="--acc-color: var(--acc-${c.id})"
+          data-color-choice="${c.id}"
+          aria-label="${esc(c.label)}"
+          aria-pressed="${renameColor === c.id ? "true" : "false"}"
+        ></button>
+      `
+    ).join("");
+
+    return `
+      <div class="modal__head">
+        <h2 class="modal__title">Sửa tài khoản</h2>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">✕</button>
+      </div>
+      <div class="modal__body">
+        <div class="field">
+          <label class="field__label" for="rename-account-input">Tên gợi nhớ</label>
+          <input
+            type="text"
+            id="rename-account-input"
+            class="text-input"
+            placeholder="Ví dụ: Work Pro"
+            value="${esc(renameValue)}"
+            aria-invalid="${modalCodeError ? "true" : "false"}"
+          />
+          <span class="field__helper ${modalCodeError ? "field__helper--error" : ""}">
+            ${esc(modalCodeError || "Dùng để phân biệt nhanh khi chuyển tài khoản.")}
+          </span>
+        </div>
+        <div class="field">
+          <span class="field__label">Màu nhận dạng tài khoản</span>
+          <div class="swatch-row">${swatches}</div>
+        </div>
+        <div class="row-between">
+          <button type="button" class="btn" id="modal-close-secondary">Huỷ</button>
+          <button type="button" class="btn btn--primary" id="modal-save-rename-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+            ${modalBusy ? "Đang lưu…" : "Lưu thay đổi"}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  const native = state?.nativeLogin;
+  const waiting = signInState.active;
+  return `
+    <div class="modal__head">
+      <h2 class="modal__title">Thiết lập tài khoản Google</h2>
+      <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">✕</button>
+    </div>
+    <div class="modal__body">
+      ${
+        native?.signedIn && !waiting
+          ? `
+            <div class="setting-row">
+              <div class="setting-row__info">
+                <span class="setting-row__label">Phiên agy hiện tại</span>
+                <span class="setting-row__hint">${esc(native.email || "Đã đăng nhập")} (${esc(native.source)})</span>
+              </div>
+              <button type="button" class="btn btn--primary" id="modal-capture-btn" ${modalBusy ? "disabled" : ""}>Lưu vào Vault</button>
+            </div>
+          `
+          : ""
+      }
+
+      ${
+        !waiting
+          ? `
+            <div class="field">
+              <span class="field__label">Đăng nhập tài khoản mới bằng Google Auth chính thức của <code>agy</code></span>
+              <span class="field__helper">Không trích xuất secret, hoàn toàn tuân thủ chính sách Google.</span>
+            </div>
+            <button type="button" class="btn btn--primary" id="modal-start-signin-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+              ${modalBusy ? "Đang khởi tạo…" : "Đăng nhập Google qua agy"}
+            </button>
+          `
+          : `
+            <div class="field">
+              <label class="field__label" for="oauth-code-input">Mã xác thực hoặc URL callback từ trình duyệt</label>
+              <input
+                type="text"
+                id="oauth-code-input"
+                class="text-input"
+                placeholder="https://antigravity.google/oauth-callback?code=…"
+                value="${esc(modalCodeValue)}"
+                aria-invalid="${modalCodeError ? "true" : "false"}"
+              />
+              <span class="field__helper ${modalCodeError ? "field__helper--error" : ""}">
+                ${esc(modalCodeError || signInState.message || "Hoàn tất đăng nhập trên trình duyệt rồi dán URL/code vào đây.")}
+              </span>
+            </div>
+            <div class="row-between">
+              <button type="button" class="btn" id="modal-cancel-signin-btn" ${modalBusy ? "disabled" : ""}>Huỷ</button>
+              <button type="button" class="btn btn--primary" id="modal-submit-code-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+                ${modalBusy ? "Đang xác nhận…" : "Xác nhận & Lưu"}
+              </button>
+            </div>
+          `
+      }
+    </div>
+  `;
+}
+
+function render() {
+  if (!state) return;
+
+  // Preserve current tab scroll position before re-rendering DOM
+  const existingContent = rootEl.querySelector<HTMLElement>(".content");
+  if (existingContent) {
+    tabScrollTop[activeTab] = existingContent.scrollTop;
+  }
+
+  const s = state.settings;
+  applyAppearance(s.tone, s.fontScale || 1.0);
+
+  const dotCls = state.refreshing
+    ? "brand__dot--syncing"
+    : state.agyVersion
+      ? ""
+      : "brand__dot--offline";
+
+  const stepLimit = s.sessionStepLimit || 800;
+  const hasCriticalStep = state.telemetry.recentSessions.some((sess) => sess.stepCount >= stepLimit);
+
+  const mainHtml =
+    activeTab === "quota"
+      ? renderQuotaPanel()
+      : activeTab === "tokens"
+        ? renderTokensPanel()
+        : renderSettingsPanel();
+
+  const agyLabel = state.agyVersion ? `agy ${state.agyVersion}` : "agy N/A";
+  const syncLabel = state.refreshing ? "syncing…" : `sync ${fmtAge(state.lastSyncMs)}`;
+
+  rootEl.innerHTML = `
+    <div class="shell">
+      <header class="topbar" data-tauri-drag-region>
+        <div class="brand" data-tauri-drag-region>
+          <span class="brand__dot ${dotCls}" aria-hidden="true"></span>
+          <h1 class="brand__title" data-tauri-drag-region>zSD</h1>
+          <span class="brand__badge">${esc(state.orcaDetected ? "ORCA" : "CLI")}</span>
+        </div>
+        <div class="topbar__actions">
+          <button type="button" class="icon-btn ${s.pinned ? "icon-btn--active" : ""}" data-action="toggle-pin" aria-pressed="${s.pinned}" aria-label="Ghim luôn nổi trên desktop" title="Ghim trên desktop">
+            ${s.pinned ? "Pinned" : "Pin"}
+          </button>
+          <button type="button" class="icon-btn ${s.compactMode ? "icon-btn--active" : ""}" data-action="toggle-compact" aria-pressed="${s.compactMode}" aria-label="Chế độ gọn">
+            ${s.compactMode ? "Full" : "Compact"}
+          </button>
+          <button type="button" class="icon-btn" data-action="refresh-active" ${state.refreshing ? 'data-state="loading" disabled' : ""} aria-label="Cập nhật ngay">↻</button>
+          <button type="button" class="icon-btn" data-action="hide-window" aria-label="Thu gọn xuống thanh menu">_</button>
+        </div>
+      </header>
+
+      <div class="tabs-bar">
+        <div class="tablist" role="tablist" aria-label="Chế độ xem zSD">
+          <button type="button" role="tab" class="tab" id="tab-quota" aria-selected="${activeTab === "quota"}" data-tab="quota">Quota (${state.accounts.length})</button>
+          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${hasCriticalStep ? " ●" : ""}</button>
+          <button type="button" role="tab" class="tab" id="tab-settings" aria-selected="${activeTab === "settings"}" data-tab="settings">Cài đặt</button>
+        </div>
+        <span class="tabs-bar__meta">${esc(syncLabel)}</span>
+      </div>
+
+      <main class="content">
+        <div role="tabpanel" aria-labelledby="tab-${activeTab}">
+          ${mainHtml}
+        </div>
+      </main>
+
+      <footer class="foot-line">
+        <span class="foot-line__left">${esc(agyLabel)} · policy-safe</span>
+        <span class="foot-line__right">${esc(s.tone)} · ${Math.round((s.fontScale || 1) * 100)}%</span>
+      </footer>
+    </div>
+
+    <div class="toast-slot" id="toast-slot"></div>
+    <dialog class="modal" id="account-modal"></dialog>
+  `;
+
+  bindEvents();
+  const nextContent = rootEl.querySelector<HTMLElement>(".content");
+  if (nextContent) {
+    nextContent.scrollTop = tabScrollTop[activeTab] || 0;
+    nextContent.addEventListener(
+      "scroll",
+      () => {
+        tabScrollTop[activeTab] = nextContent.scrollTop;
+      },
+      { passive: true }
+    );
+  }
+  renderToast();
+  syncModal();
+}
+
+function syncModal() {
+  const dlg = document.getElementById("account-modal") as HTMLDialogElement | null;
+  if (!dlg) return;
+  if (!modalOpen) {
+    if (dlg.open) dlg.close();
+    return;
+  }
+  dlg.innerHTML = renderModalContent();
+  if (!dlg.open) dlg.showModal();
+
+  document.getElementById("modal-close-btn")?.addEventListener("click", () => {
+    modalOpen = false;
+    syncModal();
+  });
+
+  document.getElementById("modal-close-secondary")?.addEventListener("click", () => {
+    modalOpen = false;
+    syncModal();
+  });
+
+  const renameInput = document.getElementById("rename-account-input") as HTMLInputElement | null;
+  renameInput?.addEventListener("input", () => {
+    renameValue = renameInput.value;
+    if (modalCodeError) modalCodeError = "";
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-color-choice]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const c = btn.dataset.colorChoice as AccountColorId;
+      if (c) {
+        renameColor = c;
+        syncModal();
+      }
+    });
+  });
+
+  document.getElementById("modal-save-rename-btn")?.addEventListener("click", async () => {
+    if (!renameValue.trim()) {
+      modalCodeError = "Tên gợi nhớ không được để trống.";
+      syncModal();
+      return;
+    }
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("rename_account", {
+        accountId: renameTargetId,
+        label: renameValue.trim(),
+        color: renameColor,
+      });
+      modalOpen = false;
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("modal-capture-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("capture_current_account", { label: null });
+      modalOpen = false;
+      render();
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("modal-start-signin-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      signInState = await invoke<SignInFlowState>("start_google_sign_in");
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  const codeInput = document.getElementById("oauth-code-input") as HTMLInputElement | null;
+  codeInput?.addEventListener("input", () => {
+    modalCodeValue = codeInput.value;
+    if (modalCodeError) modalCodeError = "";
+  });
+
+  document.getElementById("modal-cancel-signin-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    syncModal();
+    try {
+      signInState = await invoke<SignInFlowState>("cancel_google_sign_in");
+      modalCodeValue = "";
+      modalCodeError = "";
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("modal-submit-code-btn")?.addEventListener("click", async () => {
+    if (!modalCodeValue.trim()) {
+      modalCodeError = "Vui lòng dán mã hoặc URL callback Google.";
+      syncModal();
+      return;
+    }
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("submit_google_sign_in_code", {
+        codeOrUrl: modalCodeValue,
+      });
+      signInState = { active: false, phase: "idle", authUrl: null, message: null };
+      modalCodeValue = "";
+      modalOpen = false;
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+}
+
+async function commitAccountOrder(accountIds: string[]) {
+  if (!state || accountIds.length === 0) return;
+  const active = state.accounts.find((a) => a.isActive);
+  const fullOrder = active
+    ? [active.id, ...accountIds.filter((id) => id !== active.id)]
+    : accountIds;
+  try {
+    state = await invoke<DashboardState>("reorder_accounts", { accountIds: fullOrder });
+    render();
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+function bindPointerDragReorder() {
+  document.querySelectorAll<HTMLElement>("[data-reorder-container]").forEach((container) => {
+    const handles = container.querySelectorAll<HTMLElement>("[data-drag-handle]");
+    handles.forEach((handle) => {
+      handle.addEventListener("pointerdown", (startEvt) => {
+        if (startEvt.button !== 0) return;
+        const sourceItem = handle.closest<HTMLElement>("[data-account-id]");
+        const draggedId = sourceItem?.dataset.accountId;
+        if (!sourceItem || !draggedId) return;
+
+        startEvt.preventDefault();
+        isDraggingAccount = true;
+        sourceItem.classList.add("is-dragging");
+
+        let targetId: string | null = null;
+        let dropPos: "before" | "after" = "before";
+
+        const clearMarkers = () => {
+          container.querySelectorAll<HTMLElement>("[data-drop-pos]").forEach((el) => {
+            el.removeAttribute("data-drop-pos");
+          });
+        };
+
+        const onMove = (moveEvt: PointerEvent) => {
+          clearMarkers();
+          targetId = null;
+          const items = Array.from(container.querySelectorAll<HTMLElement>("[data-account-id]"));
+          for (const item of items) {
+            if (item === sourceItem) continue;
+            const rect = item.getBoundingClientRect();
+            if (moveEvt.clientY >= rect.top - 10 && moveEvt.clientY <= rect.bottom + 10) {
+              dropPos = moveEvt.clientY < rect.top + rect.height / 2 ? "before" : "after";
+              item.setAttribute("data-drop-pos", dropPos);
+              targetId = item.dataset.accountId || null;
+              break;
+            }
+          }
+        };
+
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          isDraggingAccount = false;
+          sourceItem.classList.remove("is-dragging");
+          clearMarkers();
+
+          if (targetId && targetId !== draggedId && state) {
+            const ids = state.accounts.map((a) => a.id);
+            const fromIdx = ids.indexOf(draggedId);
+            if (fromIdx >= 0) {
+              ids.splice(fromIdx, 1);
+              let toIdx = ids.indexOf(targetId);
+              if (toIdx >= 0) {
+                if (dropPos === "after") toIdx += 1;
+                ids.splice(toIdx, 0, draggedId);
+                pendingState = null;
+                void commitAccountOrder(ids);
+                return;
+              }
+            }
+          }
+          if (pendingState) {
+            state = pendingState;
+            pendingState = null;
+            render();
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+    });
+  });
+}
+
+function bindEvents() {
+  document.querySelectorAll<HTMLButtonElement>("[role='tab']").forEach((tabEl) => {
+    tabEl.addEventListener("click", () => {
+      const next = tabEl.dataset.tab as TabId;
+      if (next && next !== activeTab) {
+        activeTab = next;
+        render();
+      }
+    });
+    tabEl.addEventListener("keydown", (e) => {
+      const order: TabId[] = ["quota", "tokens", "settings"];
+      const idx = order.indexOf(activeTab);
+      if (e.key === "ArrowRight") {
+        activeTab = order[(idx + 1) % order.length];
+        render();
+        document.getElementById(`tab-${activeTab}`)?.focus();
+      } else if (e.key === "ArrowLeft") {
+        activeTab = order[(idx - 1 + order.length) % order.length];
+        render();
+        document.getElementById(`tab-${activeTab}`)?.focus();
+      }
+    });
+  });
+
+  bindPointerDragReorder();
+
+  document.querySelectorAll<HTMLElement>("[data-action]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const action = el.dataset.action;
+      try {
+        switch (action) {
+          case "toggle-pin":
+            state = await invoke<DashboardState>("toggle_pin");
+            render();
+            break;
+          case "toggle-compact":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { compactMode: !state.settings.compactMode },
+              });
+              render();
+            }
+            break;
+          case "set-font-scale":
+            if (el.dataset.scale) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { fontScale: Number(el.dataset.scale) },
+              });
+              render();
+            }
+            break;
+          case "refresh-active":
+            state = await invoke<DashboardState>("refresh_quota", { scope: "active" });
+            render();
+            break;
+          case "refresh-all":
+            state = await invoke<DashboardState>("refresh_quota", { scope: "all" });
+            render();
+            break;
+          case "refresh-one":
+            if (el.dataset.id) {
+              state = await invoke<DashboardState>("refresh_quota", { scope: el.dataset.id });
+              render();
+            }
+            break;
+          case "switch-account":
+            if (el.dataset.id) {
+              switchingAccountId = el.dataset.id;
+              render();
+              state = await invoke<DashboardState>("switch_account", { accountId: el.dataset.id });
+              switchingAccountId = null;
+              tabScrollTop.quota = 0;
+              render();
+            }
+            break;
+          case "sync-orca":
+            if (el.dataset.email) {
+              syncingOrcaEmail = el.dataset.email;
+              render();
+              state = await invoke<DashboardState>("sync_account_to_orca", {
+                email: el.dataset.email,
+              });
+              syncingOrcaEmail = null;
+              render();
+            }
+            break;
+          case "move-account":
+            if (el.dataset.id && el.dataset.dir && state) {
+              const ids = state.accounts.map((a) => a.id);
+              const idx = ids.indexOf(el.dataset.id);
+              const swap = el.dataset.dir === "up" ? idx - 1 : idx + 1;
+              if (idx >= 0 && swap >= 0 && swap < ids.length) {
+                [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+                await commitAccountOrder(ids);
+              }
+            }
+            break;
+          case "capture-current":
+            state = await invoke<DashboardState>("capture_current_account", { label: null });
+            render();
+            break;
+          case "open-add-dialog":
+            modalMode = "add";
+            modalCodeError = "";
+            modalOpen = true;
+            syncModal();
+            break;
+          case "set-tone":
+            if (el.dataset.toneId) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { tone: el.dataset.toneId },
+              });
+              render();
+            }
+            break;
+          case "toggle-statusline":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { orcaStatuslineEnabled: !state.settings.orcaStatuslineEnabled },
+              });
+              render();
+            }
+            break;
+          case "toggle-sync-orca":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { syncOrcaOnSwitch: !state.settings.syncOrcaOnSwitch },
+              });
+              render();
+            }
+            break;
+          case "toggle-autoturn":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { autoRefreshOnTurn: !state.settings.autoRefreshOnTurn },
+              });
+              render();
+            }
+            break;
+          case "rename-account":
+            if (el.dataset.id) {
+              modalMode = "rename";
+              renameTargetId = el.dataset.id;
+              renameValue = el.dataset.current || "";
+              renameColor = (el.dataset.color as AccountColorId) || "cobalt";
+              modalCodeError = "";
+              modalOpen = true;
+              syncModal();
+            }
+            break;
+          case "remove-account":
+            if (el.dataset.id) {
+              state = await invoke<DashboardState>("remove_account", { accountId: el.dataset.id });
+              render();
+            }
+            break;
+          case "hide-window":
+            await invoke("hide_window");
+            break;
+          case "quit-app":
+            await invoke("quit_app");
+            break;
+        }
+      } catch (err) {
+        switchingAccountId = null;
+        syncingOrcaEmail = null;
+        showToast(String(err));
+        render();
+      }
+    });
+  });
+
+  const intervalSelect = document.getElementById("inactive-interval-select") as HTMLSelectElement | null;
+  intervalSelect?.addEventListener("change", async () => {
+    try {
+      const mins = Number(intervalSelect.value);
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { inactiveSyncMinutes: mins },
+      });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  const stepLimitSelect = document.getElementById("step-limit-select") as HTMLSelectElement | null;
+  stepLimitSelect?.addEventListener("change", async () => {
+    try {
+      const stepLimit = Number(stepLimitSelect.value);
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { sessionStepLimit: stepLimit },
+      });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+}
+
+async function boot() {
+  state = await invoke<DashboardState>("get_dashboard_state");
+  render();
+
+  await listen<DashboardState>("zsd://state", (event) => {
+    if (isDraggingAccount) {
+      pendingState = event.payload;
+      return;
+    }
+    state = event.payload;
+    render();
+  });
+
+  await listen<SignInFlowState>("zsd://signin", (event) => {
+    signInState = event.payload;
+    if (modalOpen) syncModal();
+  });
+
+  // Live countdown ticker without re-rendering DOM
+  window.setInterval(() => {
+    document.querySelectorAll<HTMLElement>("[data-reset-iso]").forEach((el) => {
+      const iso = el.dataset.resetIso || null;
+      if (iso) {
+        el.textContent = `↻ ${fmtResetCountdown(iso)}`;
+      }
+    });
+  }, 30_000);
+}
+
+void boot();

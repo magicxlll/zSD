@@ -1,0 +1,152 @@
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
+/* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury) */
+
+:root {
+  /* Typography — 3-family ceiling (IBM Plex Sans + JetBrains Mono + Instrument Serif outlier) */
+  --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --font-body: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-luxury: "Instrument Serif", Georgia, serif;
+
+  /* 4pt Spacing scale */
+  --space-3xs: 0.125rem;
+  --space-2xs: 0.25rem;
+  --space-xs: 0.5rem;
+  --space-sm: 0.75rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --space-xl: 2.5rem;
+
+  /* Type scale — scaled proportionally via --ui-scale on html */
+  --text-2xs: 0.72rem;   /* ~11.5px at 100% — mono tags & badges */
+  --text-xs: 0.80rem;    /* ~12.8px at 100% — labels & controls */
+  --text-sm: 0.89rem;    /* ~14.2px at 100% — telemetry rows */
+  --text-base: 0.96rem;  /* ~15.4px at 100% — primary UI copy */
+  --text-md: 1.15rem;    /* ~18.4px at 100% — section & account headers */
+  --text-lg: 1.45rem;    /* ~23.2px at 100% — KPI metric */
+  --text-xl: 1.80rem;    /* ~28.8px at 100% — hero metric */
+
+  /* Per-account distinct identity palette (OKLCH, high contrast on dark paper) */
+  --acc-cobalt: oklch(72% 0.16 245);
+  --acc-emerald: oklch(74% 0.16 155);
+  --acc-amber: oklch(78% 0.16 78);
+  --acc-violet: oklch(72% 0.17 295);
+  --acc-coral: oklch(71% 0.17 28);
+  --acc-cyan: oklch(76% 0.14 198);
+  --acc-magenta: oklch(72% 0.18 335);
+  --acc-lime: oklch(79% 0.17 128);
+
+  /* Per-quota-type distinct palette */
+  --quota-gem-5h: oklch(77% 0.14 210);   /* Sky cyan */
+  --quota-gem-7d: oklch(71% 0.17 252);   /* Cobalt indigo */
+  --quota-cld-5h: oklch(76% 0.16 48);    /* Terracotta amber */
+  --quota-cld-7d: oklch(72% 0.18 302);   /* Electric orchid */
+  --quota-other-1: oklch(74% 0.16 155);  /* Emerald */
+  --quota-other-2: oklch(73% 0.17 340);  /* Rose */
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+
+  /* Easing & duration tokens */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms;
+  --dur-short: 200ms;
+  --dur-long: 340ms;
+
+  /* Z-index named scale */
+  --z-base: 1;
+  --z-raised: 10;
+  --z-sticky: 200;
+  --z-modal: 400;
+  --z-toast: 500;
+  --z-tooltip: 600;
+
+  /* Default Tone: Technical (Midnight cool-slate cockpit, OKLCH) */
+  --color-paper: oklch(13.5% 0.012 250);
+  --color-paper-2: oklch(16.8% 0.014 250);
+  --color-paper-3: oklch(20.5% 0.015 250);
+  --color-rule: oklch(26.5% 0.014 250);
+  --color-rule-2: oklch(34% 0.016 250);
+  --color-ink: oklch(94.5% 0.008 250);
+  --color-ink-2: oklch(84% 0.010 250);
+  --color-muted: oklch(68% 0.012 250);
+  --color-accent: oklch(72% 0.15 235);
+  --color-accent-soft: oklch(72% 0.15 235 / 0.12);
+  --color-accent-ink: oklch(14% 0.015 235);
+  --color-focus: oklch(78% 0.17 225);
+  --color-scrim: oklch(5% 0.01 250 / 0.72);
+
+  /* Semantic status tokens (always paired with text/icon, never colour-only) */
+  --color-ok: oklch(74% 0.15 155);
+  --color-warn: oklch(78% 0.15 75);
+  --color-danger: oklch(67% 0.19 25);
+
+  --control-h: 2.25rem;
+  --density-pad: var(--space-sm);
+  --density-gap: var(--space-xs);
+  --card-radius: var(--radius-md);
+}
+
+/* Tone 2: Austere — carbon dark, bone ink, 0ms static discipline */
+[data-tone="austere"] {
+  --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --color-paper: oklch(13% 0.006 80);
+  --color-paper-2: oklch(16% 0.007 80);
+  --color-paper-3: oklch(19.5% 0.008 80);
+  --color-rule: oklch(24% 0.007 80);
+  --color-rule-2: oklch(31% 0.008 80);
+  --color-ink: oklch(93% 0.006 80);
+  --color-ink-2: oklch(80% 0.006 80);
+  --color-muted: oklch(64% 0.006 80);
+  --color-accent: oklch(86% 0.03 80);
+  --color-accent-soft: oklch(86% 0.03 80 / 0.10);
+  --color-accent-ink: oklch(13% 0.006 80);
+  --color-focus: oklch(90% 0.04 80);
+  --dur-micro: 0ms;
+  --dur-short: 0ms;
+  --dur-long: 0ms;
+  --card-radius: var(--radius-sm);
+}
+
+/* Tone 3: Utilitarian — dense emerald-charcoal terminal readout */
+[data-tone="utilitarian"] {
+  --font-display: "JetBrains Mono", ui-monospace, monospace;
+  --color-paper: oklch(12.5% 0.008 165);
+  --color-paper-2: oklch(15.5% 0.010 165);
+  --color-paper-3: oklch(19% 0.012 165);
+  --color-rule: oklch(25% 0.012 165);
+  --color-rule-2: oklch(32% 0.014 165);
+  --color-ink: oklch(94% 0.008 165);
+  --color-ink-2: oklch(83% 0.010 165);
+  --color-muted: oklch(67% 0.012 165);
+  --color-accent: oklch(76% 0.16 155);
+  --color-accent-soft: oklch(76% 0.16 155 / 0.13);
+  --color-accent-ink: oklch(13% 0.015 155);
+  --color-focus: oklch(80% 0.17 155);
+  --density-pad: 0.625rem;
+  --density-gap: 0.375rem;
+  --card-radius: 3px;
+}
+
+/* Tone 4: Luxury — Night Foundry obsidian-violet + molten brass + Instrument Serif upright */
+[data-tone="luxury"] {
+  --font-display: "Instrument Serif", Georgia, serif;
+  --color-paper: oklch(13% 0.014 265);
+  --color-paper-2: oklch(16.5% 0.016 265);
+  --color-paper-3: oklch(20% 0.018 265);
+  --color-rule: oklch(26% 0.014 265);
+  --color-rule-2: oklch(34% 0.016 265);
+  --color-ink: oklch(95% 0.007 262);
+  --color-ink-2: oklch(84% 0.010 262);
+  --color-muted: oklch(69% 0.012 262);
+  --color-accent: oklch(76% 0.15 55);
+  --color-accent-soft: oklch(76% 0.15 55 / 0.13);
+  --color-accent-ink: oklch(14% 0.015 55);
+  --color-focus: oklch(80% 0.16 55);
+  --card-radius: var(--radius-lg);
+}
