@@ -337,6 +337,17 @@ fn write_windows_cred(contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn read_file_agy_credential() -> Result<Option<NativeCredential>, String> {
+    let file_path = token_file_path()?;
+    if file_path.exists() {
+        let raw = fs::read_to_string(&file_path)
+            .map_err(|e| format!("Cannot read agy token file: {e}"))?;
+        let parsed = parse_credential_metadata(&raw, "file")?;
+        return Ok(Some(parsed));
+    }
+    Ok(None)
+}
+
 pub fn read_native_agy_credential() -> Result<Option<NativeCredential>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -354,49 +365,36 @@ pub fn read_native_agy_credential() -> Result<Option<NativeCredential>, String> 
             }
         }
     }
-    let file_path = token_file_path()?;
-    if file_path.exists() {
-        let raw = fs::read_to_string(&file_path)
-            .map_err(|e| format!("Cannot read agy token file: {e}"))?;
-        let parsed = parse_credential_metadata(&raw, "file")?;
-        return Ok(Some(parsed));
-    }
-    Ok(None)
+    read_file_agy_credential()
 }
 
 pub fn write_native_agy_credential(contents: &str) -> Result<(), String> {
     // Validate JSON before touching active slot
     let _ = parse_credential_metadata(contents, "validate")?;
+    let file_path = token_file_path()?;
 
     #[cfg(target_os = "macos")]
     {
-        let file_path = token_file_path()?;
-        let had_keychain = read_macos_keychain()?.is_some();
-        if had_keychain {
-            write_macos_keychain(contents)?;
+        if read_macos_keychain()?.is_some() {
+            let _ = write_macos_keychain(contents);
         }
-        if file_path.exists() || !had_keychain {
-            write_private_file(&file_path, contents.as_bytes())?;
-        }
+        write_private_file(&file_path, contents.as_bytes())?;
         return Ok(());
     }
 
     #[cfg(target_os = "windows")]
     {
-        let file_path = token_file_path()?;
-        let had_cred = read_windows_cred()?.is_some();
-        if had_cred {
+        write_private_file(&file_path, contents.as_bytes())?;
+        if read_windows_cred()?.is_some() {
             write_windows_cred(contents)?;
-        }
-        if file_path.exists() || !had_cred {
-            write_private_file(&file_path, contents.as_bytes())?;
+        } else {
+            let _ = write_windows_cred(contents);
         }
         return Ok(());
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let file_path = token_file_path()?;
         write_private_file(&file_path, contents.as_bytes())?;
         Ok(())
     }
@@ -511,12 +509,11 @@ pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-pub fn capture_current_login_into_vault(
+pub fn capture_credential_into_vault(
     vault: &mut VaultFileData,
+    cred: NativeCredential,
     custom_label: Option<String>,
-) -> Result<StoredAccount, String> {
-    let cred = read_native_agy_credential()?
-        .ok_or_else(|| "No active agy login found. Sign in with agy first.".to_string())?;
+) -> StoredAccount {
     let email = cred
         .email
         .clone()
@@ -536,7 +533,7 @@ pub fn capture_current_login_into_vault(
         let id = existing.id.clone();
         let cloned = existing.clone();
         vault.selected_account_id = Some(id);
-        return Ok(cloned);
+        return cloned;
     }
 
     let id = format!("acc_{}", &sha256_hex(&format!("{email}:{ts}"))[..12]);
@@ -560,7 +557,36 @@ pub fn capture_current_login_into_vault(
     };
     vault.accounts.push(account.clone());
     vault.selected_account_id = Some(id);
-    Ok(account)
+    account
+}
+
+pub fn pick_newly_logged_in_credential(
+    file_cred: Option<NativeCredential>,
+    os_cred: Option<NativeCredential>,
+    pre_file_fp: Option<&str>,
+    pre_os_fp: Option<&str>,
+) -> Option<NativeCredential> {
+    // SSH_* headless sign-in writes to antigravity-oauth-token first; prefer changed file credential over stale CredMan/Keychain
+    if let Some(ref fc) = file_cred {
+        if pre_file_fp != Some(fc.fingerprint.as_str()) {
+            return file_cred;
+        }
+    }
+    if let Some(ref oc) = os_cred {
+        if pre_os_fp != Some(oc.fingerprint.as_str()) {
+            return os_cred;
+        }
+    }
+    file_cred.or(os_cred)
+}
+
+pub fn capture_current_login_into_vault(
+    vault: &mut VaultFileData,
+    custom_label: Option<String>,
+) -> Result<StoredAccount, String> {
+    let cred = read_native_agy_credential()?
+        .ok_or_else(|| "No active agy login found. Sign in with agy first.".to_string())?;
+    Ok(capture_credential_into_vault(vault, cred, custom_label))
 }
 
 #[cfg(test)]
@@ -600,5 +626,28 @@ mod tests {
         reorder_vault_accounts(&mut vault, &["c".to_string(), "a".to_string()]);
         let ids: Vec<&str> = vault.accounts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn prefers_changed_file_credential_over_stale_os_store() {
+        let old_os = parse_credential_metadata(
+            r#"{"auth_method":"consumer","id_token_email":"old@gmail.com","token":{"refresh_token":"1//old"}}"#,
+            "credential-manager",
+        )
+        .unwrap();
+        let new_file = parse_credential_metadata(
+            r#"{"auth_method":"consumer","id_token_email":"new@gmail.com","token":{"refresh_token":"1//new"}}"#,
+            "file",
+        )
+        .unwrap();
+        let picked = pick_newly_logged_in_credential(
+            Some(new_file),
+            Some(old_os.clone()),
+            Some(&old_os.fingerprint),
+            Some(&old_os.fingerprint),
+        )
+        .unwrap();
+        assert_eq!(picked.email.as_deref(), Some("new@gmail.com"));
+        assert_eq!(picked.source, "file");
     }
 }

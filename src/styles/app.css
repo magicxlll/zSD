@@ -365,14 +365,52 @@ p {
 
 .quota-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
   gap: var(--density-gap);
-  align-items: start;
+  align-items: stretch;
 }
 
 .quota-grid > .orca-banner,
 .quota-grid > .row-between {
   grid-column: 1 / -1;
+}
+
+.quota-grid .account-card {
+  height: 100%;
+  justify-content: flex-start;
+  gap: var(--space-xs);
+}
+
+.quota-grid .account-card__head {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.42rem;
+}
+
+.quota-grid .account-card__left {
+  width: 100%;
+  align-items: flex-start;
+}
+
+.quota-grid .account-card__id {
+  flex: 1;
+  min-width: 0;
+}
+
+.quota-grid .account-card__name-row {
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.quota-grid .account-card__actions {
+  width: 100%;
+  justify-content: flex-end;
+  padding-top: 0.3rem;
+  border-top: 1px solid var(--color-rule);
+}
+
+.quota-grid .account-card__actions > :first-child {
+  margin-right: auto;
 }
 
 /* Account Card (single containment layer — crisp 1px hairline border, matte color swatch, zero side-stripe) */
@@ -757,13 +795,27 @@ p {
 
 .compact-grid--grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
   gap: 0.45rem;
   align-items: stretch;
 }
 
 .compact-grid--grid > .orca-banner {
   grid-column: 1 / -1;
+}
+
+.compact-grid--grid .compact-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  row-gap: 0.38rem;
+  height: 100%;
+  align-content: start;
+}
+
+.compact-grid--grid .compact-row__pools {
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  justify-content: flex-start;
 }
 
 .compact-row {

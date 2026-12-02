@@ -24,9 +24,10 @@ use crate::agy_cli::{
     open_url_in_browser, run_agy_usage,
 };
 use crate::credentials::{
-    app_data_dir, capture_current_login_into_vault, claude_cli_dir, detect_native_login_status,
-    gemini_cli_dir, is_valid_account_color, load_vault, now_ms, read_native_agy_credential,
-    reorder_vault_accounts, save_vault, write_native_agy_credential,
+    app_data_dir, capture_credential_into_vault, capture_current_login_into_vault,
+    claude_cli_dir, detect_native_login_status, gemini_cli_dir, is_valid_account_color,
+    load_vault, now_ms, pick_newly_logged_in_credential, read_file_agy_credential,
+    read_native_agy_credential, reorder_vault_accounts, save_vault, write_native_agy_credential,
 };
 use crate::host_sync::{
     detect_local_ipv4_hints, fetch_remote_host_snapshot, generate_pairing_token,
@@ -53,6 +54,8 @@ struct ActiveSignInProcess {
     child: Child,
     previous_credential: Option<String>,
     previous_selected_id: Option<String>,
+    pre_file_fp: Option<String>,
+    pre_os_fp: Option<String>,
     recent_output: Arc<Mutex<Vec<String>>>,
 }
 
@@ -1302,6 +1305,9 @@ async fn start_google_sign_in(
 
         // Refresh existing matching account snapshot ONLY; never re-add a previously deleted native token
         let prev_native = read_native_agy_credential().ok().flatten();
+        let prev_file = read_file_agy_credential().ok().flatten();
+        let pre_os_fp = prev_native.as_ref().map(|n| n.fingerprint.clone());
+        let pre_file_fp = prev_file.as_ref().map(|f| f.fingerprint.clone());
         let stale_proc = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
             if let Some(native) = prev_native.as_ref() {
@@ -1362,6 +1368,8 @@ async fn start_google_sign_in(
                 child,
                 previous_credential: prev_native.map(|n| n.contents),
                 previous_selected_id: prev_selected,
+                pre_file_fp,
+                pre_os_fp,
                 recent_output: recent_output.clone(),
             });
         }
@@ -1432,8 +1440,26 @@ async fn start_google_sign_in(
             }
         }
 
+        // Wait briefly (~1.8s) so `start_google_sign_in` returns with the OAuth URL & waiting phase when ready
+        for _ in 0..45 {
+            if got_url.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if let Ok(g) = state_clone.inner.lock() {
+                if g.sign_in_state.phase != "starting" {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        let current_flow = state_clone
+            .inner
+            .lock()
+            .map(|g| g.sign_in_state.clone())
+            .unwrap_or(flow_state);
         emit_sign_in_state(&app_clone, &state_clone);
-        Ok(flow_state)
+        Ok(current_flow)
     })
     .await
     .map_err(|e| format!("Sign-in spawn failed: {e}"))?
@@ -1521,9 +1547,21 @@ async fn submit_google_sign_in_code(
             return Err(detail_msg);
         }
 
+        std::thread::sleep(Duration::from_millis(50));
+        let file_cred = read_file_agy_credential().ok().flatten();
+        let os_cred = read_native_agy_credential().ok().flatten();
+        let chosen_cred = pick_newly_logged_in_credential(
+            file_cred,
+            os_cred,
+            proc_wrap.pre_file_fp.as_deref(),
+            proc_wrap.pre_os_fp.as_deref(),
+        )
+        .ok_or_else(|| "Không đọc được token mới sau khi `agy acp --login` hoàn tất.".to_string())?;
+        let _ = write_native_agy_credential(&chosen_cred.contents);
+
         let (new_id, email, sync_orca, known, saved_state) = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
-            let acc = capture_current_login_into_vault(&mut guard.vault, None)?;
+            let acc = capture_credential_into_vault(&mut guard.vault, chosen_cred, None);
             if let Some(stored) = guard.vault.accounts.iter_mut().find(|a| a.id == acc.id) {
                 stored.last_quota = None;
             }

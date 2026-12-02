@@ -152,23 +152,23 @@
   --card-radius: var(--radius-lg);
 }
 
-/* Tone 5: E-Ink Color — warm cellulose matte rag paper (non-glaring L ~88%) + Kaleido 3 mineral pigments */
+/* Tone 5: E-Ink Color — soft warm ivory paper ("trắng ngà", low chroma C=0.005) + Kaleido 3 pigments */
 [data-tone="eink"] {
   color-scheme: light;
   --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
-  --color-paper: oklch(88.2% 0.014 82);
-  --color-paper-2: oklch(91.0% 0.012 82);
-  --color-paper-3: oklch(83.6% 0.016 80);
-  --color-rule: oklch(76.0% 0.014 78);
-  --color-rule-2: oklch(62.5% 0.016 76);
-  --color-ink: oklch(21.0% 0.012 72);
-  --color-ink-2: oklch(31.5% 0.012 72);
-  --color-muted: oklch(45.5% 0.011 75);
+  --color-paper: oklch(95.0% 0.005 88);
+  --color-paper-2: oklch(97.0% 0.004 88);
+  --color-paper-3: oklch(91.5% 0.006 86);
+  --color-rule: oklch(84.5% 0.006 86);
+  --color-rule-2: oklch(71.5% 0.008 82);
+  --color-ink: oklch(20.5% 0.009 75);
+  --color-ink-2: oklch(31.5% 0.009 75);
+  --color-muted: oklch(47.0% 0.008 80);
   --color-accent: oklch(44.5% 0.115 245);
-  --color-accent-soft: oklch(44.5% 0.115 245 / 0.11);
-  --color-accent-ink: oklch(93.5% 0.008 82);
+  --color-accent-soft: oklch(44.5% 0.115 245 / 0.10);
+  --color-accent-ink: oklch(97.0% 0.004 88);
   --color-focus: oklch(38.5% 0.128 245);
-  --color-scrim: oklch(24.0% 0.012 78 / 0.42);
+  --color-scrim: oklch(24.0% 0.010 78 / 0.40);
 
   /* E-Ink Color semantic inks (mineral pigment print contrast >= 4.5:1 on warm paper) */
   --color-ok: oklch(46.0% 0.105 155);

@@ -31,7 +31,7 @@ const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
   { id: "austere", name: "Austere", desc: "Graphite carbon · Static 0ms" },
   { id: "utilitarian", name: "Utilitarian", desc: "Mineral pine · High density" },
   { id: "luxury", name: "Luxury", desc: "Charcoal foundry · Brushed brass" },
-  { id: "eink", name: "E-Ink Color", desc: "Light mode · Giấy mờ & màu E-Ink" },
+  { id: "eink", name: "E-Ink Color", desc: "Light mode · Giấy trắng ngà & màu E-Ink" },
 ];
 
 const ACCOUNT_COLORS: { id: AccountColorId; label: string }[] = [
@@ -1637,7 +1637,10 @@ function syncModal() {
       }
     }, 12_000);
     try {
-      signInState = await invoke<SignInFlowState>("start_google_sign_in");
+      const flowRes = await invoke<SignInFlowState>("start_google_sign_in");
+      if (!(signInState.active && signInState.authUrl && !flowRes.authUrl)) {
+        signInState = flowRes;
+      }
     } catch (err) {
       modalCodeError = String(err);
     } finally {
