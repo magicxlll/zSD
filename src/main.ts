@@ -108,7 +108,11 @@ let remoteSearchHits: OrcaSearchHit[] = [];
 let searchBusy = false;
 let otaInstalling = false;
 
-const rootEl = document.getElementById("app") as HTMLDivElement;
+const rootEl = document.getElementById("shell-root") as HTMLDivElement;
+
+function renderSwitch(action: string, checked: boolean, label: string): string {
+  return `<button type="button" role="switch" class="switch" data-action="${action}" aria-checked="${checked}" aria-label="${esc(label)}"><span class="switch__thumb" aria-hidden="true"></span></button>`;
+}
 
 function esc(raw: unknown): string {
   return String(raw ?? "")
@@ -228,9 +232,9 @@ function computeQuotaTokenEstimate(acc: AccountSummary, b: QuotaBucket): string 
     return `~Còn ${fmtTokens(estRemaining)} / ~${fmtTokens(estTotal)} tok · Đã dùng ${windowLabel}: ${fmtTokens(windowTokens)}`;
   }
   if (windowTokens > 0) {
-    return `Đã dùng ${windowLabel}: ${fmtTokens(windowTokens)} tok · API chỉ trả %`;
+    return `Đã dùng ${windowLabel}: ${fmtTokens(windowTokens)} tok`;
   }
-  return `Chưa có turn cục bộ trong ${windowLabel}`;
+  return "";
 }
 
 function showToast(msg: string, isOk = false) {
@@ -354,9 +358,7 @@ function renderQuotaCard(acc: AccountSummary): string {
           const estLine = computeQuotaTokenEstimate(acc, b);
           const groupTitle = g.description ? `title="${esc(g.description)}"` : "";
           const resetTitle =
-            resetLabel === "Reset now"
-              ? 'title="Đã tới giờ reset trên server — nhấn làm mới để cập nhật % mới"'
-              : "";
+            resetLabel === "Reset now" ? 'title="Đã tới mốc reset trên server"' : "";
 
           return `
             <div class="quota-row" style="--quota-color: ${qColor}">
@@ -367,7 +369,7 @@ function renderQuotaCard(acc: AccountSummary): string {
                 ${alertPill}
               </div>
               <div class="quota-row__metrics">
-                <span class="quota-row__reset" data-reset-iso="${esc(b.resetTime || "")}" ${resetTitle}>${icon("refresh")} <span>${esc(resetLabel)}</span></span>
+                <span class="quota-row__reset" data-reset-iso="${esc(b.resetTime || "")}" ${resetTitle}>${esc(resetLabel)}</span>
                 <span class="quota-row__pct ${pctCls}">${pct}%</span>
               </div>
               <progress class="quota-bar" value="${pct}" max="100" aria-label="${esc(g.name)} ${esc(b.name)}"></progress>
@@ -458,7 +460,7 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
         ) ?? [];
       const nextIso = acc.lastQuota?.groups[0]?.buckets[0]?.resetTime ?? null;
       const resetTxt = nextIso
-        ? `<span class="quota-row__reset" data-reset-iso="${esc(nextIso)}">${icon("refresh")} <span>${esc(fmtResetCountdown(nextIso))}</span></span>`
+        ? `<span class="quota-row__reset" data-reset-iso="${esc(nextIso)}">${esc(fmtResetCountdown(nextIso))}</span>`
         : "";
 
       return `
@@ -524,7 +526,6 @@ function renderQuotaPanel(): string {
         <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm tài khoản</button>
         <button type="button" class="btn" data-action="refresh-all" ${state.refreshing ? 'data-state="loading" disabled' : ""}>${icon("refresh")} ${state.refreshing ? "Đang đồng bộ…" : "Đồng bộ tất cả"}</button>
       </div>
-      <p class="quota-note">*API Google Antigravity chỉ cấp % còn lại; hạn mức token tổng (~) là ước lượng động từ log cục bộ.</p>
     </div>
   `;
 }
@@ -837,18 +838,14 @@ function renderSettingsPanel(): string {
   const ota = state.otaInfo;
   const mcp = state.mcpStatus;
 
-  const tones = TONE_OPTIONS.map(
-    (t) => `
-      <button type="button" class="tone-option" data-action="set-tone" data-tone-id="${t.id}" aria-pressed="${s.tone === t.id ? "true" : "false"}">
-        <span class="tone-option__name">${esc(t.name)}</span>
-        <span class="tone-option__desc">${esc(t.desc)}</span>
-      </button>
-    `
+  const toneOptions = TONE_OPTIONS.map(
+    (t) =>
+      `<option value="${t.id}" ${s.tone === t.id ? "selected" : ""}>${esc(t.name)} · ${esc(t.desc)}</option>`
   ).join("");
 
-  const scaleButtons = FONT_SCALE_PRESETS.map((p) => {
+  const scaleOptions = FONT_SCALE_PRESETS.map((p) => {
     const active = Math.abs((s.fontScale || 1.0) - p.value) < 0.03;
-    return `<button type="button" class="btn ${active ? "btn--active" : ""}" data-action="set-font-scale" data-scale="${p.value}" aria-pressed="${active}">${p.label}</button>`;
+    return `<option value="${p.value}" ${active ? "selected" : ""}>${esc(p.label)}</option>`;
   }).join("");
 
   const accountRows = state.accounts
@@ -856,7 +853,7 @@ function renderSettingsPanel(): string {
       const accColor = getAccountColorCss(a.color);
       return `
         <div
-          class="setting-row setting-account-row"
+          class="settings-item setting-account-row"
           style="--acc-color: ${accColor}"
           data-reorder-item="setting-row"
           data-account-id="${esc(a.id)}"
@@ -865,7 +862,7 @@ function renderSettingsPanel(): string {
             <button type="button" class="drag-handle" data-drag-handle aria-label="Kéo thả ${esc(a.label)}">${icon("gripVertical")}</button>
             <span class="acc-dot" aria-hidden="true"></span>
             <div class="setting-row__info">
-              <span class="setting-row__label">${esc(a.label)} ${a.isActive ? "(Active)" : ""}</span>
+              <span class="setting-row__label">${esc(a.label)}${a.isActive ? " · Active" : ""}</span>
               <span class="setting-row__hint">${esc(a.email)}</span>
             </div>
           </div>
@@ -897,187 +894,172 @@ function renderSettingsPanel(): string {
     .join("");
 
   const envOptions = [
-    `<option value="" ${!s.remoteOrcaEnv ? "selected" : ""}>ORCA Local (máy này)</option>`,
+    `<option value="" ${!s.remoteOrcaEnv ? "selected" : ""}>ORCA Local</option>`,
     ...state.orcaEnvironments.map(
       (e) =>
-        `<option value="${esc(e.id)}" ${s.remoteOrcaEnv === e.id || s.remoteOrcaEnv === e.name ? "selected" : ""}>${esc(e.name)} (${esc(e.id.slice(0, 8))})</option>`
+        `<option value="${esc(e.id)}" ${s.remoteOrcaEnv === e.id || s.remoteOrcaEnv === e.name ? "selected" : ""}>${esc(e.name)}</option>`
     ),
   ].join("");
 
   const otaStatusText = ota.error
     ? ota.error
     : ota.updateAvailable
-      ? `Có bản mới ${ota.latestVersion || ""} (${ota.assetName || "installer"})`
+      ? `Có bản mới ${ota.latestVersion || ""}`
       : ota.latestVersion
-        ? `Đang ở bản mới nhất (${ota.latestVersion})`
-        : `Phiên bản hiện tại: v${state.appVersion}`;
+        ? `Mới nhất (${ota.latestVersion})`
+        : `v${state.appVersion}`;
 
   return `
     <div class="panel-stack">
       <section class="section-block">
-        <h2 class="section-block__title">Cập nhật tự động (OTA · GitHub Releases)</h2>
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Phiên bản zSD v${esc(state.appVersion)}</span>
-            <span class="setting-row__hint">${esc(otaStatusText)}</span>
+        <h2 class="section-block__title">Hiển thị</h2>
+        <div class="settings-group">
+          <div class="settings-item">
+            <label class="setting-row__label" for="tone-select">Giao diện (Tone)</label>
+            <select class="select-input" id="tone-select">${toneOptions}</select>
           </div>
-          <div class="row-actions row-actions--tight">
-            <button type="button" class="btn" data-action="check-ota">${icon("refresh")} Kiểm tra</button>
-            ${
-              ota.updateAvailable && ota.downloadUrl && ota.assetName
-                ? `<button type="button" class="btn btn--primary" data-action="install-ota" data-url="${esc(ota.downloadUrl)}" data-asset="${esc(ota.assetName)}" ${otaInstalling ? 'data-state="loading" disabled' : ""}>${icon("download")} ${otaInstalling ? "Đang tải…" : "Cập nhật ngay"}</button>`
-                : ""
-            }
+          <div class="settings-item">
+            <label class="setting-row__label" for="font-scale-select">Cỡ chữ</label>
+            <select class="select-input" id="font-scale-select">${scaleOptions}</select>
+          </div>
+          <div class="settings-item">
+            <label class="setting-row__label" for="step-limit-select">Ngưỡng Step / phiên</label>
+            <select class="select-input" id="step-limit-select">
+              <option value="600" ${s.sessionStepLimit === 600 ? "selected" : ""}>600 steps</option>
+              <option value="800" ${s.sessionStepLimit === 800 ? "selected" : ""}>800 steps (Chuẩn)</option>
+              <option value="1200" ${s.sessionStepLimit === 1200 ? "selected" : ""}>1.200 steps</option>
+              <option value="1600" ${s.sessionStepLimit === 1600 ? "selected" : ""}>1.600 steps</option>
+            </select>
           </div>
         </div>
       </section>
 
       <section class="section-block">
-        <h2 class="section-block__title">Hiển thị &amp; Kích cỡ chữ</h2>
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Kích cỡ chữ giao diện (${Math.round((s.fontScale || 1.0) * 100)}%)</span>
-            <span class="setting-row__hint">Tăng độ lớn toàn bộ bảng quota, model và thông số</span>
+        <h2 class="section-block__title">ORCA &amp; Đồng bộ an toàn</h2>
+        <div class="settings-group">
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <label class="setting-row__label" for="inactive-interval-select">Đồng bộ nền</label>
+              <span class="setting-row__hint">Giữ token tài khoản phụ nằm im, tránh OAuth flag</span>
+            </div>
+            <select class="select-input" id="inactive-interval-select">
+              <option value="0" ${s.inactiveSyncMinutes === 0 ? "selected" : ""}>Chỉ Active (An toàn)</option>
+              <option value="30" ${s.inactiveSyncMinutes === 30 ? "selected" : ""}>30 phút</option>
+              <option value="60" ${s.inactiveSyncMinutes === 60 ? "selected" : ""}>60 phút</option>
+              <option value="120" ${s.inactiveSyncMinutes === 120 ? "selected" : ""}>120 phút</option>
+            </select>
           </div>
-          <div class="scale-group">
-            ${scaleButtons}
+          <div class="settings-item">
+            <span class="setting-row__label">Tự sync Active sau turn</span>
+            ${renderSwitch("toggle-autoturn", s.autoRefreshOnTurn, "Tự sync Active sau turn")}
           </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Ngưỡng cảnh báo Step tối ưu / phiên</span>
-            <span class="setting-row__hint">Vàng ở 65%, Đỏ nhấp nháy ở 100%</span>
+          <div class="settings-item">
+            <span class="setting-row__label">Đồng bộ chuyển TK sang ORCA</span>
+            ${renderSwitch("toggle-sync-orca", s.syncOrcaOnSwitch, "Đồng bộ chuyển tài khoản sang ORCA")}
           </div>
-          <select class="select-input" id="step-limit-select" aria-label="Ngưỡng cảnh báo Step">
-            <option value="600" ${s.sessionStepLimit === 600 ? "selected" : ""}>600 steps</option>
-            <option value="800" ${s.sessionStepLimit === 800 ? "selected" : ""}>800 steps (Khuyên dùng)</option>
-            <option value="1200" ${s.sessionStepLimit === 1200 ? "selected" : ""}>1.200 steps</option>
-            <option value="1600" ${s.sessionStepLimit === 1600 ? "selected" : ""}>1.600 steps</option>
-          </select>
-        </div>
-      </section>
-
-      <section class="section-block">
-        <h2 class="section-block__title">Tone giao diện (Dark)</h2>
-        <div class="tone-grid">${tones}</div>
-      </section>
-
-      <section class="section-block">
-        <h2 class="section-block__title">ORCA, MCP Server &amp; Đồng bộ</h2>
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">zSD MCP Server (<code>--mcp</code>)</span>
-            <span class="setting-row__hint">AGY: ${mcp.agyInstalled ? "Đã cài" : "Chưa cài"} · Claude Code: ${mcp.claudeInstalled ? "Đã cài" : "Chưa cài"}</span>
-          </div>
-          <button type="button" class="btn ${(mcp.agyInstalled || mcp.claudeInstalled) ? "btn--active" : "btn--primary"}" data-action="install-mcp">
-            ${icon("plugConnected")} ${(mcp.agyInstalled && mcp.claudeInstalled) ? "Cập nhật MCP" : "Cài MCP Server"}
-          </button>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__info">
+          <div class="settings-item">
             <span class="setting-row__label">StatusLine trong terminal ORCA</span>
-            <span class="setting-row__hint">Hiển thị % quota &amp; tài khoản dưới footer của <code>agy</code></span>
+            ${renderSwitch("toggle-statusline", s.orcaStatuslineEnabled, "StatusLine trong terminal ORCA")}
           </div>
-          <button type="button" class="btn ${s.orcaStatuslineEnabled ? "btn--active" : ""}" data-action="toggle-statusline" aria-pressed="${s.orcaStatuslineEnabled}">
-            ${s.orcaStatuslineEnabled ? "Đang bật" : "Đang tắt"}
-          </button>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Đồng bộ chuyển tài khoản sang ORCA</span>
-            <span class="setting-row__hint">Tự gọi <code>orca account select</code> khi bấm đổi tài khoản</span>
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <span class="setting-row__label">zSD MCP Server (<code>--mcp</code>)</span>
+              <span class="setting-row__hint">AGY: ${mcp.agyInstalled ? "OK" : "—"} · Claude: ${mcp.claudeInstalled ? "OK" : "—"}</span>
+            </div>
+            <button type="button" class="btn ${(mcp.agyInstalled || mcp.claudeInstalled) ? "" : "btn--primary"}" data-action="install-mcp">
+              ${icon("plugConnected")} ${(mcp.agyInstalled && mcp.claudeInstalled) ? "Cập nhật" : "Cài MCP"}
+            </button>
           </div>
-          <button type="button" class="btn ${s.syncOrcaOnSwitch ? "btn--active" : ""}" data-action="toggle-sync-orca" aria-pressed="${s.syncOrcaOnSwitch}">
-            ${s.syncOrcaOnSwitch ? "Bật" : "Tắt"}
-          </button>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Tự đồng bộ sau mỗi turn</span>
-            <span class="setting-row__hint">Theo dõi local SQLite và chạy <code>agy /usage</code> khi turn vừa xong</span>
-          </div>
-          <button type="button" class="btn ${s.autoRefreshOnTurn ? "btn--active" : ""}" data-action="toggle-autoturn" aria-pressed="${s.autoRefreshOnTurn}">
-            ${s.autoRefreshOnTurn ? "Bật" : "Tắt"}
-          </button>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <span class="setting-row__label">Chu kỳ sync tài khoản nền</span>
-            <span class="setting-row__hint">Giãn cách an toàn tránh bị Google gắn cờ</span>
-          </div>
-          <select class="select-input" id="inactive-interval-select" aria-label="Chu kỳ sync tài khoản nền">
-            <option value="10" ${s.inactiveSyncMinutes === 10 ? "selected" : ""}>10 phút</option>
-            <option value="15" ${s.inactiveSyncMinutes === 15 ? "selected" : ""}>15 phút (Khuyên dùng)</option>
-            <option value="30" ${s.inactiveSyncMinutes === 30 ? "selected" : ""}>30 phút</option>
-            <option value="60" ${s.inactiveSyncMinutes === 60 ? "selected" : ""}>60 phút</option>
-          </select>
         </div>
       </section>
 
       <section class="section-block" id="settings-remote-section">
-        <h2 class="section-block__title">Đồng bộ Client - Host (Tailscale / LAN)</h2>
-
-        <div class="form-card">
-          <div class="row-between">
+        <h2 class="section-block__title">Client - Host (Tailscale / LAN)</h2>
+        <div class="settings-group">
+          <div class="settings-item">
             <div class="setting-row__info">
-              <span class="setting-row__label">${icon("server")} Chế độ Host (máy chia sẻ phiên &amp; telemetry)</span>
-              <span class="setting-row__hint">Chỉ chia sẻ JSON phiên &amp; token cho máy Client (không lộ credentials). Khác mạng hãy dùng IP Tailscale <code>100.x.x.x</code>.</span>
+              <span class="setting-row__label">${icon("server")} Chế độ Host</span>
+              <span class="setting-row__hint">Chia sẻ telemetry non-secret cho Client</span>
             </div>
-            <button type="button" class="btn ${s.hostServerEnabled ? "btn--active" : ""}" data-action="toggle-host-server" aria-pressed="${s.hostServerEnabled}">
-              ${s.hostServerEnabled ? "Đang bật" : "Đang tắt"}
-            </button>
+            ${renderSwitch("toggle-host-server", s.hostServerEnabled, "Chế độ Host")}
           </div>
-          <div class="mono-box">Host URL: ${esc(hostIpHint)} · Token: ${esc(s.hostServerToken)}</div>
-          <div class="url-chip-list">
-            ${hostCandidateButtons || `<button type="button" class="btn" data-action="copy-text" data-copy="${esc(hostIpHint)}" data-label="URL">${icon("copy")} Copy URL</button>`}
-            <button type="button" class="btn" data-action="copy-text" data-copy="${esc(s.hostServerToken)}" data-label="Token">${icon("copy")} Copy Token</button>
-            <button type="button" class="btn" data-action="regen-host-token">${icon("refresh")} Đổi Token</button>
-          </div>
-        </div>
-
-        <div class="form-card">
-          <span class="setting-row__label">${icon("plugConnected")} Chế độ Client (máy kết nối tới Host)</span>
-          <div class="form-grid-2">
-            <div class="field">
-              <label class="field__label" for="remote-name-input">Tên tab Host</label>
-              <input type="text" id="remote-name-input" class="text-input" value="${esc(s.remoteHostName)}" placeholder="Host" />
+          ${
+            s.hostServerEnabled
+              ? `
+                <div class="settings-item settings-item--stack">
+                  <div class="mono-box">${esc(hostIpHint)} · Token: ${esc(s.hostServerToken)}</div>
+                  <div class="url-chip-list">
+                    ${hostCandidateButtons || `<button type="button" class="btn" data-action="copy-text" data-copy="${esc(hostIpHint)}" data-label="URL">${icon("copy")} URL</button>`}
+                    <button type="button" class="btn" data-action="copy-text" data-copy="${esc(s.hostServerToken)}" data-label="Token">${icon("copy")} Token</button>
+                    <button type="button" class="btn" data-action="regen-host-token">${icon("refresh")} Đổi Token</button>
+                  </div>
+                </div>
+              `
+              : ""
+          }
+          <div class="settings-item settings-item--stack">
+            <span class="setting-row__label">${icon("plugConnected")} Chế độ Client (Kết nối tới Host)</span>
+            <div class="form-grid-2">
+              <div class="field">
+                <label class="field__label" for="remote-name-input">Tên tab Host</label>
+                <input type="text" id="remote-name-input" class="text-input" value="${esc(s.remoteHostName)}" placeholder="Host" />
+              </div>
+              <div class="field">
+                <label class="field__label" for="remote-orca-env-select">ORCA Environment</label>
+                <select id="remote-orca-env-select" class="select-input">${envOptions}</select>
+              </div>
             </div>
-            <div class="field">
-              <label class="field__label" for="remote-orca-env-select">ORCA Environment</label>
-              <select id="remote-orca-env-select" class="select-input">${envOptions}</select>
+            <div class="form-grid-2">
+              <div class="field">
+                <label class="field__label" for="remote-url-input">URL Tailscale Host</label>
+                <input type="text" id="remote-url-input" class="text-input" value="${esc(s.remoteHostUrl)}" placeholder="http://100.99.204.17:39471" />
+              </div>
+              <div class="field">
+                <label class="field__label" for="remote-token-input">Pairing Token</label>
+                <input type="password" id="remote-token-input" class="text-input" value="${esc(s.remoteHostToken)}" placeholder="Token Host" />
+              </div>
             </div>
-          </div>
-          <div class="field">
-            <label class="field__label" for="remote-url-input">Địa chỉ Tailscale / LAN của Host</label>
-            <input type="text" id="remote-url-input" class="text-input" value="${esc(s.remoteHostUrl)}" placeholder="http://100.99.204.17:39471" />
-          </div>
-          <div class="field">
-            <label class="field__label" for="remote-token-input">Pairing Token</label>
-            <input type="password" id="remote-token-input" class="text-input" value="${esc(s.remoteHostToken)}" placeholder="Dán token từ máy Host" />
-          </div>
-          <div class="row-between">
-            <span class="setting-row__hint">${state.remoteHost.connected ? "Đã kết nối Client - Host thành công" : s.remoteHostUrl ? esc(state.remoteHost.error || "Chưa kết nối") : "Nhập URL Tailscale và Token từ máy Host rồi lưu"}</span>
-            <button type="button" class="btn btn--primary" id="save-remote-btn">Lưu &amp; Kết nối</button>
+            <div class="row-between">
+              <span class="setting-row__hint">${state.remoteHost.connected ? "Đã kết nối" : s.remoteHostUrl ? esc(state.remoteHost.error || "Chưa kết nối") : "Chưa cấu hình"}</span>
+              <button type="button" class="btn btn--primary" id="save-remote-btn">Lưu &amp; Kết nối</button>
+            </div>
           </div>
         </div>
       </section>
 
       <section class="section-block" data-reorder-container="settings">
         <div class="row-between">
-          <h2 class="section-block__title">Quản lý &amp; Sắp xếp tài khoản (${state.accounts.length})</h2>
+          <h2 class="section-block__title">Tài khoản cố định (${state.accounts.length})</h2>
           <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm</button>
         </div>
-        ${accountRows || `<p class="quota-note">Chưa có tài khoản đã lưu.</p>`}
+        <div class="settings-group">
+          ${accountRows || `<div class="settings-item"><span class="setting-row__hint">Chưa có tài khoản đã lưu.</span></div>`}
+        </div>
+      </section>
+
+      <section class="section-block">
+        <h2 class="section-block__title">Ứng dụng &amp; OTA</h2>
+        <div class="settings-group">
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <span class="setting-row__label">zSD v${esc(state.appVersion)}</span>
+              <span class="setting-row__hint">${esc(otaStatusText)}</span>
+            </div>
+            <div class="row-actions row-actions--tight">
+              <button type="button" class="btn" data-action="check-ota">${icon("refresh")} Kiểm tra</button>
+              ${
+                ota.updateAvailable && ota.downloadUrl && ota.assetName
+                  ? `<button type="button" class="btn btn--primary" data-action="install-ota" data-url="${esc(ota.downloadUrl)}" data-asset="${esc(ota.assetName)}" ${otaInstalling ? 'data-state="loading" disabled' : ""}>${icon("download")} ${otaInstalling ? "Đang tải…" : "Cập nhật"}</button>`
+                  : ""
+              }
+            </div>
+          </div>
+        </div>
       </section>
 
       <div class="row-between">
-        <button type="button" class="btn" data-action="capture-current">Lưu login agy hiện tại</button>
-        <button type="button" class="btn btn--danger" data-action="quit-app">Thoát hẳn app</button>
+        <button type="button" class="btn" data-action="capture-current">Lưu login hiện tại</button>
+        <button type="button" class="btn btn--danger" data-action="quit-app">Thoát app</button>
       </div>
     </div>
   `;
@@ -1393,9 +1375,6 @@ function render() {
         <span class="foot-line__right">${esc(s.tone)} · ${Math.round((s.fontScale || 1) * 100)}%</span>
       </footer>
     </div>
-
-    <div class="toast-slot" id="toast-slot"></div>
-    <dialog class="modal" id="account-modal"></dialog>
   `;
 
   bindEvents();
@@ -1410,8 +1389,6 @@ function render() {
       { passive: true }
     );
   }
-  renderToast();
-  syncModal();
 }
 
 async function beginReauthFlow(email: string) {
@@ -1451,6 +1428,11 @@ function syncModal() {
       void invoke("cancel_google_sign_in");
     }
     syncModal();
+    if (pendingState) {
+      state = pendingState;
+      pendingState = null;
+      render();
+    }
   };
 
   dlg.oncancel = (evt) => {
@@ -1622,11 +1604,19 @@ function syncModal() {
     modalBusy = true;
     modalCodeError = "";
     syncModal();
+    const watchdog = window.setTimeout(() => {
+      if (modalBusy && modalOpen) {
+        modalBusy = false;
+        modalCodeError = "Quá thời gian chờ `agy acp --login`. Thử lại hoặc kiểm tra `agy` CLI.";
+        syncModal();
+      }
+    }, 12_000);
     try {
       signInState = await invoke<SignInFlowState>("start_google_sign_in");
     } catch (err) {
-      showToast(String(err));
+      modalCodeError = String(err);
     } finally {
+      window.clearTimeout(watchdog);
       modalBusy = false;
       syncModal();
     }
@@ -1811,14 +1801,6 @@ function bindEvents() {
               render();
             }
             break;
-          case "set-font-scale":
-            if (el.dataset.scale) {
-              state = await invoke<DashboardState>("update_settings", {
-                patch: { fontScale: Number(el.dataset.scale) },
-              });
-              render();
-            }
-            break;
           case "refresh-active":
             state = await invoke<DashboardState>("refresh_quota", { scope: "active" });
             render();
@@ -1846,10 +1828,6 @@ function bindEvents() {
               switchingAccountId = null;
               tabScrollTop.quota = 0;
               render();
-              const switched = state.accounts.find((a) => a.id === targetId);
-              if (switched && isAuthQuotaError(switched.lastQuota)) {
-                await beginReauthFlow(switched.email);
-              }
             }
             break;
           case "reauth-account":
@@ -1955,14 +1933,6 @@ function bindEvents() {
             modalCodeError = "";
             modalOpen = true;
             syncModal();
-            break;
-          case "set-tone":
-            if (el.dataset.toneId) {
-              state = await invoke<DashboardState>("update_settings", {
-                patch: { tone: el.dataset.toneId },
-              });
-              render();
-            }
             break;
           case "toggle-statusline":
             if (state) {
@@ -2080,6 +2050,30 @@ function bindEvents() {
     remoteSearchQuery = remoteSearchEl.value;
   });
 
+  const toneSelect = document.getElementById("tone-select") as HTMLSelectElement | null;
+  toneSelect?.addEventListener("change", async () => {
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { tone: toneSelect.value },
+      });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  const fontScaleSelect = document.getElementById("font-scale-select") as HTMLSelectElement | null;
+  fontScaleSelect?.addEventListener("change", async () => {
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { fontScale: Number(fontScaleSelect.value) },
+      });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
   const intervalSelect = document.getElementById("inactive-interval-select") as HTMLSelectElement | null;
   intervalSelect?.addEventListener("change", async () => {
     try {
@@ -2136,7 +2130,7 @@ async function boot() {
   render();
 
   await listen<DashboardState>("zsd://state", (event) => {
-    if (isDraggingAccount || isUserEditingInput()) {
+    if (isDraggingAccount || isUserEditingInput() || modalOpen) {
       pendingState = event.payload;
       return;
     }
@@ -2146,11 +2140,14 @@ async function boot() {
 
   await listen<SignInFlowState>("zsd://signin", (event) => {
     signInState = event.payload;
+    if (signInState.phase !== "starting") {
+      modalBusy = false;
+    }
     if (modalOpen) syncModal();
   });
 
   window.setInterval(() => {
-    if (pendingState && !isDraggingAccount && !isUserEditingInput()) {
+    if (pendingState && !isDraggingAccount && !isUserEditingInput() && !modalOpen) {
       state = pendingState;
       pendingState = null;
       render();
@@ -2158,9 +2155,8 @@ async function boot() {
     }
     document.querySelectorAll<HTMLElement>("[data-reset-iso]").forEach((el) => {
       const iso = el.dataset.resetIso || null;
-      const span = el.querySelector("span");
-      if (iso && span) {
-        span.textContent = fmtResetCountdown(iso);
+      if (iso) {
+        el.textContent = fmtResetCountdown(iso);
       }
     });
   }, 15_000);

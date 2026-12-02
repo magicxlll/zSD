@@ -188,7 +188,7 @@ impl Default for AppSettings {
             pinned: false,
             compact_mode: false,
             auto_refresh_on_turn: true,
-            inactive_sync_minutes: 15,
+            inactive_sync_minutes: 0,
             orca_statusline_enabled: false,
             font_scale: 1.0,
             session_step_limit: 800,

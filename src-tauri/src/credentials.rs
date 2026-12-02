@@ -385,8 +385,10 @@ pub fn write_native_agy_credential(contents: &str) -> Result<(), String> {
     {
         let file_path = token_file_path()?;
         let had_cred = read_windows_cred()?.is_some();
-        let cred_res = write_windows_cred(contents);
-        if file_path.exists() || !had_cred || cred_res.is_err() {
+        if had_cred {
+            write_windows_cred(contents)?;
+        }
+        if file_path.exists() || !had_cred {
             write_private_file(&file_path, contents.as_bytes())?;
         }
         return Ok(());

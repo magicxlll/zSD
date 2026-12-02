@@ -290,12 +290,18 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
 }
 
 pub fn extract_google_auth_url(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.starts_with("https://accounts.google.com/o/oauth2/")
-        && trimmed.contains("response_type=code")
-        && trimmed.contains("antigravity.google/oauth-callback")
+    let idx = line.find("https://accounts.google.com/o/oauth2/")?;
+    let url = line[idx..]
+        .split(|c: char| c.is_whitespace() || c == '\x1b' || c == '"' || c == '\'')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if url.contains("response_type=code")
+        && (url.contains("antigravity.google/oauth-callback")
+            || url.contains("antigravity.google%2Foauth-callback")
+            || url.contains("antigravity.google%2foauth-callback"))
     {
-        Some(trimmed.to_string())
+        Some(url.to_string())
     } else {
         None
     }
@@ -314,5 +320,13 @@ mod tests {
         assert_eq!(parsed.groups[0].buckets.len(), 2);
         assert_eq!(parsed.groups[0].buckets[0].remaining_pct, 84.9);
         assert_eq!(parsed.groups[0].buckets[1].remaining_pct, 100.0);
+    }
+
+    #[test]
+    fn extracts_google_oauth_url_inline() {
+        let noisy = "  Open: https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=abc\x1b[0m\n";
+        let extracted = extract_google_auth_url(noisy).unwrap();
+        assert!(extracted.starts_with("https://accounts.google.com/o/oauth2/"));
+        assert!(extracted.contains("response_type=code"));
     }
 }

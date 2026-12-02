@@ -129,6 +129,11 @@ fn load_settings() -> AppSettings {
         settings.remote_host_name = "Host".to_string();
         dirty = true;
     }
+    if settings.inactive_sync_minutes > 0 && settings.inactive_sync_minutes < 30 {
+        // Migrate aggressive 5-15m multi-account background cycling to safe Active-only mode (0)
+        settings.inactive_sync_minutes = 0;
+        dirty = true;
+    }
     if settings.host_server_token.trim().is_empty() {
         settings.host_server_token = generate_pairing_token();
         dirty = true;
@@ -153,12 +158,13 @@ fn is_quota_auth_error(snap: &Option<QuotaSnapshot>) -> bool {
         || err.contains("revoked")
         || err.contains("oauth")
         || err.contains("hết hạn xác thực")
+        || err.contains("token trong vault")
 }
 
 fn normalize_quota_snapshot(mut snap: QuotaSnapshot) -> QuotaSnapshot {
     if is_quota_auth_error(&Some(snap.clone())) {
         snap.error = Some(
-            "Hết hạn xác thực Google (authentication failed). Nhấn \"Xác thực lại\" để lấy mã & dán vào zSD."
+            "Không đọc được /usage (phiên tạm hết hạn hoặc timeout). Token trong Vault vẫn được giữ an toàn — nhấn ↻ để thử lại hoặc Xác thực lại nếu bị thu hồi."
                 .to_string(),
         );
     }
@@ -371,10 +377,8 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
             }
         }
         let next_orca = fetch_orca_account_status();
-        let next_ips = detect_local_ipv4_hints();
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
         guard.orca_status = next_orca;
-        guard.local_ips = next_ips;
         guard.refreshing = false;
         guard.last_sync_ms = now_ms();
         let out = build_dashboard_state(&guard);
@@ -404,8 +408,17 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
         }
     }
 
+    let total_targets = ordered_ids.len();
     let mut did_swap_away = false;
-    for id in ordered_ids {
+    let mut consecutive_auth_errors = 0usize;
+    for (idx, id) in ordered_ids.into_iter().enumerate() {
+        if idx > 0 {
+            // Pace sequential multi-account probes so OAuth endpoints & keyring aren't hammered
+            std::thread::sleep(Duration::from_millis(1400));
+            if total_targets > 2 && consecutive_auth_errors >= 2 {
+                break;
+            }
+        }
         let is_active = active_id_opt.as_deref() == Some(id.as_str());
         let creds_opt = state
             .inner
@@ -415,23 +428,37 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
 
         if let Some(creds) = creds_opt {
             if !is_active || original_native.as_deref() != Some(creds.as_str()) {
-                if write_native_agy_credential(&creds).is_ok() {
-                    if !is_active {
-                        did_swap_away = true;
+                match write_native_agy_credential(&creds) {
+                    Ok(()) => {
+                        if !is_active {
+                            did_swap_away = true;
+                        }
+                    }
+                    Err(_) => {
+                        continue;
                     }
                 }
             }
             let snap = normalize_quota_snapshot(run_agy_usage());
+            if is_quota_auth_error(&Some(snap.clone())) {
+                consecutive_auth_errors += 1;
+            } else {
+                consecutive_auth_errors = 0;
+            }
+            let is_ok = snap.status == "ok";
             if let Ok(mut guard) = state.inner.lock() {
                 if let Some(acc) = guard.vault.accounts.iter_mut().find(|a| a.id == id) {
                     acc.last_quota = Some(snap);
                     acc.updated_at_ms = now_ms();
-                    if let Ok(Some(updated_native)) = read_native_agy_credential() {
-                        if updated_native.fingerprint == acc.fingerprint
-                            || (!acc.email.is_empty()
-                                && updated_native.email.as_deref() == Some(acc.email.as_str()))
-                        {
-                            acc.credentials_json = updated_native.contents;
+                    // Never overwrite a saved immutable vault credential on error/timeout
+                    if is_ok {
+                        if let Ok(Some(updated_native)) = read_native_agy_credential() {
+                            if updated_native.fingerprint == acc.fingerprint
+                                || (!acc.email.is_empty()
+                                    && updated_native.email.as_deref() == Some(acc.email.as_str()))
+                            {
+                                acc.credentials_json = updated_native.contents;
+                            }
                         }
                     }
                 }
@@ -446,38 +473,10 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     }
 
     let next_orca = fetch_orca_account_status();
-    let (remote_url, remote_token, orca_env) = state
-        .inner
-        .lock()
-        .map(|g| {
-            (
-                g.settings.remote_host_url.clone(),
-                g.settings.remote_host_token.clone(),
-                g.settings.remote_orca_env.clone(),
-            )
-        })
-        .unwrap_or_default();
-
-    let next_envs = fetch_orca_environments();
-    let env_opt = if orca_env.trim().is_empty() {
-        None
-    } else {
-        Some(orca_env.as_str())
-    };
-    let next_agents = fetch_orca_live_agents(env_opt);
-    let next_remote = fetch_remote_host_snapshot(&remote_url, &remote_token);
-    let next_mcp = check_zsd_mcp_status();
-    let next_ips = detect_local_ipv4_hints();
-
     let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
     pin_active_account_first(&mut guard.vault);
     let _ = save_vault(&guard.vault);
     guard.orca_status = next_orca;
-    guard.orca_environments = next_envs;
-    guard.orca_live_agents = next_agents;
-    guard.remote_host = next_remote;
-    guard.mcp_status = next_mcp;
-    guard.local_ips = next_ips;
     if guard.orca_status.connected {
         guard.orca_detected = true;
     }
@@ -864,7 +863,7 @@ async fn update_settings(
             guard.settings.auto_refresh_on_turn = auto_turn;
         }
         if let Some(mins) = patch.inactive_sync_minutes {
-            guard.settings.inactive_sync_minutes = mins.clamp(5, 120);
+            guard.settings.inactive_sync_minutes = if mins == 0 { 0 } else { mins.clamp(30, 120) };
         }
         if let Some(sl) = patch.orca_statusline_enabled {
             set_orca_statusline(sl)?;
@@ -1284,22 +1283,34 @@ async fn start_google_sign_in(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SignInFlowState, String> {
-    let bin = find_agy_binary()
-        .ok_or_else(|| "Không tìm thấy lệnh `agy` trên máy.".to_string())?;
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = find_agy_binary()
+            .ok_or_else(|| "Không tìm thấy lệnh `agy` trên máy.".to_string())?;
 
-    // Backup current native credential before starting new login & terminate any stale sign-in proc
-    let prev_native = read_native_agy_credential().ok().flatten().map(|c| c.contents);
-    {
-        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
-        if let Some(mut stale) = guard.sign_in_proc.take() {
+        // Read existing native credential outside Mutex, terminate any stale proc asynchronously
+        let prev_native = read_native_agy_credential().ok().flatten().map(|c| c.contents);
+        let stale_proc = {
+            let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            if prev_native.is_some() {
+                let _ = capture_current_login_into_vault(&mut guard.vault, None);
+                let _ = save_vault(&guard.vault);
+            }
+            guard.sign_in_proc.take()
+        };
+        if let Some(mut stale) = stale_proc {
             let _ = stale.child.kill();
-            let _ = stale.child.wait();
+            std::thread::spawn(move || {
+                let _ = stale.child.wait();
+            });
         }
-        if prev_native.is_some() {
-            let _ = capture_current_login_into_vault(&mut guard.vault, None);
-            let _ = save_vault(&guard.vault);
-        }
-        let prev_selected = guard.vault.selected_account_id.clone();
+
+        let prev_selected = state_clone
+            .inner
+            .lock()
+            .map(|g| g.vault.selected_account_id.clone())
+            .unwrap_or(None);
 
         let mut cmd = Command::new(bin);
         cmd.args(["acp", "--login"])
@@ -1316,35 +1327,74 @@ async fn start_google_sign_in(
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        guard.sign_in_state = SignInFlowState {
+        let flow_state = SignInFlowState {
             active: true,
             phase: "starting".to_string(),
             auth_url: None,
-            message: Some("Đang mở liên kết đăng nhập Google từ `agy`…".to_string()),
+            message: Some("Đang lấy liên kết đăng nhập Google từ `agy`…".to_string()),
         };
-        guard.sign_in_proc = Some(ActiveSignInProcess {
-            child,
-            previous_credential: prev_native,
-            previous_selected_id: prev_selected,
-        });
 
-        // Spawn reader threads for stdout & stderr to capture OAuth URL
-        for stream_opt in [stdout.map(|s| Box::new(BufReader::new(s)) as Box<dyn BufRead + Send>),
-                           stderr.map(|s| Box::new(BufReader::new(s)) as Box<dyn BufRead + Send>)] {
+        {
+            let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            guard.sign_in_state = flow_state.clone();
+            guard.sign_in_proc = Some(ActiveSignInProcess {
+                child,
+                previous_credential: prev_native,
+                previous_selected_id: prev_selected,
+            });
+        }
+
+        let got_url = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_err_line = Arc::new(Mutex::new(Option::<String>::None));
+
+        for stream_opt in [
+            stdout.map(|s| Box::new(BufReader::new(s)) as Box<dyn BufRead + Send>),
+            stderr.map(|s| Box::new(BufReader::new(s)) as Box<dyn BufRead + Send>),
+        ] {
             if let Some(reader) = stream_opt {
-                let app_r = app.clone();
-                let state_r = state.inner().clone();
+                let app_r = app_clone.clone();
+                let state_r = state_clone.clone();
+                let got_url_r = got_url.clone();
+                let last_err_r = last_err_line.clone();
                 std::thread::spawn(move || {
                     for line in reader.lines().map_while(Result::ok) {
                         if let Some(url) = extract_google_auth_url(&line) {
+                            got_url_r.store(true, std::sync::atomic::Ordering::SeqCst);
                             let _ = open_url_in_browser(&url);
                             if let Ok(mut g) = state_r.inner.lock() {
                                 g.sign_in_state.phase = "waiting".to_string();
                                 g.sign_in_state.auth_url = Some(url);
                                 g.sign_in_state.message = Some(
-                                    "Hoàn tất đăng nhập Google trong trình duyệt, sau đó dán mã hoặc URL callback vào đây."
+                                    "Chọn tài khoản Google trên trình duyệt, copy đoạn mã ('code into your application') rồi dán vào đây."
                                         .to_string(),
                                 );
+                            }
+                            emit_sign_in_state(&app_r, &state_r);
+                        } else {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut le) = last_err_r.lock() {
+                                    *le = Some(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    // If stream closed before any OAuth URL arrived, release UI out of "starting"
+                    if !got_url_r.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(120));
+                        if !got_url_r.load(std::sync::atomic::Ordering::SeqCst) {
+                            let err_txt = last_err_r.lock().ok().and_then(|g| g.clone());
+                            if let Ok(mut g) = state_r.inner.lock() {
+                                if g.sign_in_state.active && g.sign_in_state.phase == "starting" {
+                                    g.sign_in_state.phase = "waiting".to_string();
+                                    g.sign_in_state.message = Some(
+                                        err_txt.unwrap_or_else(|| {
+                                            "Nếu trình duyệt đã mở trang xác thực Google, hãy copy mã hoặc URL dán vào ô bên trên."
+                                                .to_string()
+                                        }),
+                                    );
+                                }
                             }
                             emit_sign_in_state(&app_r, &state_r);
                         }
@@ -1352,11 +1402,12 @@ async fn start_google_sign_in(
                 });
             }
         }
-    }
 
-    emit_sign_in_state(&app, &state);
-    let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
-    Ok(guard.sign_in_state.clone())
+        emit_sign_in_state(&app_clone, &state_clone);
+        Ok(flow_state)
+    })
+    .await
+    .map_err(|e| format!("Sign-in spawn failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1593,8 +1644,8 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                         .inner
                         .lock()
                         .map(|g| g.settings.inactive_sync_minutes)
-                        .unwrap_or(15);
-                    if last_inactive_sync.elapsed() >= Duration::from_secs(mins * 60) {
+                        .unwrap_or(0);
+                    if mins > 0 && last_inactive_sync.elapsed() >= Duration::from_secs(mins * 60) {
                         last_inactive_sync = Instant::now();
                         let has_accounts = state
                             .inner
@@ -1627,17 +1678,7 @@ pub fn run() {
     let settings = load_settings();
     let mut scanner = TelemetryScanner::default();
     let telemetry = scanner.scan();
-    let orca_status = fetch_orca_account_status();
-    let orca_detected = detect_orca_installed() || orca_status.connected;
-    let orca_environments = fetch_orca_environments();
-    let env_opt = if settings.remote_orca_env.trim().is_empty() {
-        None
-    } else {
-        Some(settings.remote_orca_env.as_str())
-    };
-    let orca_live_agents = fetch_orca_live_agents(env_opt);
-    let local_ips = detect_local_ipv4_hints();
-    let mcp_status = check_zsd_mcp_status();
+    let orca_detected = detect_orca_installed();
 
     let host_server = HostServerState::new(
         settings.host_server_enabled,
@@ -1653,14 +1694,14 @@ pub fn run() {
             settings: settings.clone(),
             telemetry,
             scanner,
-            agy_version: get_agy_version(),
+            agy_version: None,
             orca_detected,
-            orca_status,
-            orca_environments,
-            orca_live_agents,
-            local_ips,
+            orca_status: OrcaAccountStatus::default(),
+            orca_environments: Vec::new(),
+            orca_live_agents: Vec::new(),
+            local_ips: Vec::new(),
             remote_host: RemoteHostSnapshot::default(),
-            mcp_status,
+            mcp_status: McpIntegrationStatus::default(),
             ota_info: OtaUpdateInfo {
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
                 ..Default::default()
@@ -1768,10 +1809,39 @@ pub fn run() {
 
             apply_window_mode(&app_handle, &settings, true);
 
-            // Initial non-blocking active quota fetch + background OTA check on startup
+            // Fast async discovery & initial active quota probe AFTER window is immediately visible
             let app_boot = app.handle().clone();
             let state_boot = state_setup.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                let agy_ver = get_agy_version();
+                let orca_status = fetch_orca_account_status();
+                let orca_envs = fetch_orca_environments();
+                let env_str = state_boot
+                    .inner
+                    .lock()
+                    .map(|g| g.settings.remote_orca_env.clone())
+                    .unwrap_or_default();
+                let env_opt = if env_str.trim().is_empty() {
+                    None
+                } else {
+                    Some(env_str.as_str())
+                };
+                let orca_agents = fetch_orca_live_agents(env_opt);
+                let local_ips = detect_local_ipv4_hints();
+                let mcp_status = check_zsd_mcp_status();
+                if let Ok(mut g) = state_boot.inner.lock() {
+                    g.agy_version = agy_ver;
+                    if orca_status.connected {
+                        g.orca_detected = true;
+                    }
+                    g.orca_status = orca_status;
+                    g.orca_environments = orca_envs;
+                    g.orca_live_agents = orca_agents;
+                    g.local_ips = local_ips;
+                    g.mcp_status = mcp_status;
+                }
+                emit_state(&app_boot, &state_boot);
+
                 let _ = run_refresh_sync(&app_boot, &state_boot, "active");
                 let ota = check_latest_ota();
                 if let Ok(mut g) = state_boot.inner.lock() {
