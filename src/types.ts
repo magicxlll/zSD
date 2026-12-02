@@ -109,6 +109,71 @@ export interface AppSettings {
   fontScale: number;
   sessionStepLimit: number;
   syncOrcaOnSwitch: boolean;
+  windowWidth: number | null;
+  windowHeight: number | null;
+  hostServerEnabled: boolean;
+  hostServerPort: number;
+  hostServerToken: string;
+  remoteHostName: string;
+  remoteHostUrl: string;
+  remoteHostToken: string;
+  remoteOrcaEnv: string;
+}
+
+export interface OrcaEnvInfo {
+  id: string;
+  name: string;
+}
+
+export interface OrcaLiveAgent {
+  orcaSessionId: string | null;
+  terminalHandle: string | null;
+  kind: string;
+  agent: string;
+  state: string;
+  workspace: string;
+  repo: string;
+  title: string | null;
+  lastMessage: string | null;
+  updatedAt: number;
+}
+
+export interface OrcaSearchHit {
+  sessionId: string;
+  agent: string;
+  title: string;
+  snippet: string;
+  updatedAt: string;
+  workspace: string;
+}
+
+export interface RemoteHostSnapshot {
+  configured: boolean;
+  connected: boolean;
+  hostName: string | null;
+  hostOs: string | null;
+  fetchedAtMs: number;
+  error: string | null;
+  telemetry: TelemetrySummary | null;
+}
+
+export interface McpIntegrationStatus {
+  agyInstalled: boolean;
+  claudeInstalled: boolean;
+  executablePath: string;
+}
+
+export interface OtaUpdateInfo {
+  checkedAtMs: number;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  downloadUrl: string | null;
+  releaseNotes: string | null;
+  error: string | null;
 }
 
 export interface OrcaAccountStatus {
@@ -146,6 +211,13 @@ export interface DashboardState {
   agyVersion: string | null;
   orcaDetected: boolean;
   orcaStatus: OrcaAccountStatus;
+  orcaEnvironments: OrcaEnvInfo[];
+  orcaLiveAgents: OrcaLiveAgent[];
+  localIps: string[];
+  remoteHost: RemoteHostSnapshot;
+  mcpStatus: McpIntegrationStatus;
+  otaInfo: OtaUpdateInfo;
+  appVersion: string;
   refreshing: boolean;
   lastSyncMs: number;
 }

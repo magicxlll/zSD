@@ -3,6 +3,9 @@ import arrowDown from "@tabler/icons/outline/arrow-down.svg?raw";
 import arrowUp from "@tabler/icons/outline/arrow-up.svg?raw";
 import bolt from "@tabler/icons/outline/bolt.svg?raw";
 import check from "@tabler/icons/outline/check.svg?raw";
+import copy from "@tabler/icons/outline/copy.svg?raw";
+import download from "@tabler/icons/outline/download.svg?raw";
+import focus2 from "@tabler/icons/outline/focus-2.svg?raw";
 import gripVertical from "@tabler/icons/outline/grip-vertical.svg?raw";
 import layoutList from "@tabler/icons/outline/layout-list.svg?raw";
 import login from "@tabler/icons/outline/login.svg?raw";
@@ -11,8 +14,12 @@ import minus from "@tabler/icons/outline/minus.svg?raw";
 import pencil from "@tabler/icons/outline/pencil.svg?raw";
 import pin from "@tabler/icons/outline/pin.svg?raw";
 import pinned from "@tabler/icons/outline/pinned.svg?raw";
+import playerPlay from "@tabler/icons/outline/player-play.svg?raw";
+import plugConnected from "@tabler/icons/outline/plug-connected.svg?raw";
 import plus from "@tabler/icons/outline/plus.svg?raw";
 import refresh from "@tabler/icons/outline/refresh.svg?raw";
+import search from "@tabler/icons/outline/search.svg?raw";
+import server from "@tabler/icons/outline/server.svg?raw";
 import terminal2 from "@tabler/icons/outline/terminal-2.svg?raw";
 import trash from "@tabler/icons/outline/trash.svg?raw";
 import x from "@tabler/icons/outline/x.svg?raw";
@@ -23,6 +30,9 @@ const RAW_ICONS = {
   arrowUp,
   bolt,
   check,
+  copy,
+  download,
+  focus2,
   gripVertical,
   layoutList,
   login,
@@ -31,8 +41,12 @@ const RAW_ICONS = {
   pencil,
   pin,
   pinned,
+  playerPlay,
+  plugConnected,
   plus,
   refresh,
+  search,
+  server,
   terminal2,
   trash,
   x,

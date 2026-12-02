@@ -998,6 +998,91 @@ p {
   color: var(--color-muted);
 }
 
+/* Search bar & stacked form card for remote Tailscale / OTA / ORCA fleet */
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.search-bar .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  background-color: var(--color-paper-2);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--card-radius);
+}
+
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+.fleet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  padding: 0.5rem 0.65rem;
+  background-color: var(--color-paper-2);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--card-radius);
+}
+
+.fleet-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.fleet-row__title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fleet-row__sub {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--color-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mono-box {
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  padding: 0.35rem 0.5rem;
+  background-color: var(--color-paper);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-2);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+@media (max-width: 24rem) {
+  .form-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
 .setting-row__info {
   display: flex;
   flex-direction: column;

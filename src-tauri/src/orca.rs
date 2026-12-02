@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::agy_cli::{configure_hidden_command, extract_google_auth_url};
-use crate::models::OrcaAccountStatus;
+use crate::models::{OrcaAccountStatus, OrcaEnvInfo, OrcaLiveAgent, OrcaSearchHit};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +11,7 @@ pub struct OrcaTerminalInfo {
     pub handle: String,
     pub title: String,
     pub worktree_path: String,
+    pub pane_key: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -89,6 +90,12 @@ fn run_orca_json(args: &[&str]) -> Result<String, String> {
         });
     }
     Ok(stdout)
+}
+
+fn clean_env_opt(env_sel: Option<&str>) -> Option<&str> {
+    env_sel
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
 }
 
 pub fn parse_orca_account_list_json(raw: &str) -> OrcaAccountStatus {
@@ -203,6 +210,158 @@ pub fn fetch_orca_account_status() -> OrcaAccountStatus {
     parse_orca_account_list_json(&stdout)
 }
 
+pub fn parse_orca_environments_json(raw: &str) -> Vec<OrcaEnvInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(arr) = val
+        .get("result")
+        .and_then(|r| r.get("environments"))
+        .and_then(|e| e.as_array())
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?.trim().to_string();
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                None
+            } else {
+                Some(OrcaEnvInfo { id, name })
+            }
+        })
+        .collect()
+}
+
+pub fn fetch_orca_environments() -> Vec<OrcaEnvInfo> {
+    let Ok(stdout) = run_orca_json(&["environment", "list", "--json"]) else {
+        return Vec::new();
+    };
+    parse_orca_environments_json(&stdout)
+}
+
+pub fn parse_orca_agents_and_terminals_json(
+    agents_raw: &str,
+    terminals_raw: Option<&str>,
+) -> Vec<OrcaLiveAgent> {
+    let mut pane_to_handle = std::collections::HashMap::<String, String>::new();
+    let mut worktree_to_handle = std::collections::HashMap::<String, String>::new();
+
+    if let Some(traw) = terminals_raw {
+        if let Ok(tval) = serde_json::from_str::<serde_json::Value>(traw.trim()) {
+            if let Some(tlist) = tval
+                .get("result")
+                .and_then(|r| r.get("terminals"))
+                .and_then(|t| t.as_array())
+            {
+                for t in tlist {
+                    let connected = t.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let writable = t.get("writable").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let handle = t.get("handle").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !connected || !writable || handle.is_empty() {
+                        continue;
+                    }
+                    let wid = t.get("worktreeId").and_then(|v| v.as_str()).unwrap_or("");
+                    let tid = t.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
+                    let lid = t.get("leafId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !tid.is_empty() && !lid.is_empty() {
+                        pane_to_handle.insert(format!("{tid}:{lid}"), handle.to_string());
+                    }
+                    if !wid.is_empty() {
+                        worktree_to_handle
+                            .entry(wid.to_string())
+                            .or_insert_with(|| handle.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok(aval) = serde_json::from_str::<serde_json::Value>(agents_raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(list) = aval
+        .get("result")
+        .and_then(|r| r.get("agents"))
+        .and_then(|a| a.as_array())
+    else {
+        return Vec::new();
+    };
+
+    list.iter()
+        .map(|item| {
+            let pane_key = item.get("paneKey").and_then(|v| v.as_str()).unwrap_or("");
+            let wid = item.get("worktreeId").and_then(|v| v.as_str()).unwrap_or("");
+            let handle = pane_to_handle
+                .get(pane_key)
+                .cloned()
+                .or_else(|| worktree_to_handle.get(wid).cloned());
+
+            OrcaLiveAgent {
+                orca_session_id: item
+                    .get("orcaSessionId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                terminal_handle: handle,
+                kind: item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("terminal")
+                    .to_string(),
+                agent: item
+                    .get("agent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                state: item
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("done")
+                    .to_string(),
+                workspace: item
+                    .get("workspace")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                repo: item
+                    .get("repo")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                last_message: item
+                    .get("lastAssistantMessage")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(120).collect()),
+                updated_at: item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+pub fn fetch_orca_live_agents(env_sel: Option<&str>) -> Vec<OrcaLiveAgent> {
+    let mut agent_args = vec!["agent", "list", "--json"];
+    let mut term_args = vec!["terminal", "list", "--json"];
+    if let Some(env_name) = clean_env_opt(env_sel) {
+        agent_args.splice(2..2, ["--environment", env_name]);
+        term_args.splice(2..2, ["--environment", env_name]);
+    }
+    let Ok(agents_raw) = run_orca_json(&agent_args) else {
+        return Vec::new();
+    };
+    let terms_raw = run_orca_json(&term_args).ok();
+    parse_orca_agents_and_terminals_json(&agents_raw, terms_raw.as_deref())
+}
+
 pub fn select_orca_antigravity_account(email: &str) -> Result<OrcaAccountStatus, String> {
     let stdout = run_orca_json(&[
         "account",
@@ -213,8 +372,8 @@ pub fn select_orca_antigravity_account(email: &str) -> Result<OrcaAccountStatus,
         email,
         "--json",
     ])?;
-    let val: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("Lỗi đọc kết quả ORCA: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("Lỗi đọc kết quả ORCA: {e}"))?;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let msg = val
             .get("error")
@@ -261,11 +420,17 @@ pub fn pick_active_antigravity_terminal(raw: &str) -> Option<OrcaTerminalInfo> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let tid = item.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
+        let lid = item.get("leafId").and_then(|v| v.as_str()).unwrap_or("");
+        let pane_key = if !tid.is_empty() && !lid.is_empty() {
+            Some(format!("{tid}:{lid}"))
+        } else {
+            None
+        };
         let last_out = item
             .get("lastOutputAt")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        // Prefer explicitly antigravity-tagged terminals first, then newest output
         let score = if agent_id == "antigravity" {
             last_out.saturating_add(1_000_000_000_000)
         } else {
@@ -278,6 +443,7 @@ pub fn pick_active_antigravity_terminal(raw: &str) -> Option<OrcaTerminalInfo> {
                     handle: handle.to_string(),
                     title,
                     worktree_path,
+                    pane_key,
                 },
             ));
         }
@@ -285,7 +451,29 @@ pub fn pick_active_antigravity_terminal(raw: &str) -> Option<OrcaTerminalInfo> {
     best.map(|b| b.1)
 }
 
-pub fn find_active_antigravity_terminal() -> Result<OrcaTerminalInfo, String> {
+pub fn find_active_antigravity_terminal_in_env(
+    env_sel: Option<&str>,
+) -> Result<OrcaTerminalInfo, String> {
+    if let Some(env_name) = clean_env_opt(env_sel) {
+        if let Ok(active_out) = run_orca_json(&[
+            "terminal",
+            "list",
+            "--worktree",
+            "active",
+            "--environment",
+            env_name,
+            "--json",
+        ]) {
+            if let Some(t) = pick_active_antigravity_terminal(&active_out) {
+                return Ok(t);
+            }
+        }
+        let all_out = run_orca_json(&["terminal", "list", "--environment", env_name, "--json"])?;
+        return pick_active_antigravity_terminal(&all_out).ok_or_else(|| {
+            format!("Không tìm thấy tab terminal sẵn sàng trên ORCA ({env_name}).")
+        });
+    }
+
     if let Ok(active_out) = run_orca_json(&["terminal", "list", "--worktree", "active", "--json"]) {
         if let Some(t) = pick_active_antigravity_terminal(&active_out) {
             return Ok(t);
@@ -297,10 +485,24 @@ pub fn find_active_antigravity_terminal() -> Result<OrcaTerminalInfo, String> {
     })
 }
 
-pub fn send_to_orca_terminal(handle: &str, text: &str, press_enter: bool) -> Result<(), String> {
+#[allow(dead_code)]
+pub fn find_active_antigravity_terminal() -> Result<OrcaTerminalInfo, String> {
+    find_active_antigravity_terminal_in_env(None)
+}
+
+pub fn send_to_orca_terminal_in_env(
+    env_sel: Option<&str>,
+    handle: &str,
+    text: &str,
+    press_enter: bool,
+) -> Result<(), String> {
     let mut args = vec!["terminal", "send", "--terminal", handle, "--text", text];
     if press_enter {
         args.push("--enter");
+    }
+    if let Some(env_name) = clean_env_opt(env_sel) {
+        args.push("--environment");
+        args.push(env_name);
     }
     args.push("--json");
     let stdout = run_orca_json(&args)?;
@@ -309,10 +511,30 @@ pub fn send_to_orca_terminal(handle: &str, text: &str, press_enter: bool) -> Res
             let err = val
                 .get("error")
                 .and_then(|v| v.as_str())
+                .or_else(|| {
+                    val.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                })
                 .unwrap_or("Không gửi được lệnh tới tab ORCA");
             return Err(err.to_string());
         }
     }
+    Ok(())
+}
+
+pub fn send_to_orca_terminal(handle: &str, text: &str, press_enter: bool) -> Result<(), String> {
+    send_to_orca_terminal_in_env(None, handle, text, press_enter)
+}
+
+pub fn focus_orca_tab_in_env(env_sel: Option<&str>, handle: &str) -> Result<(), String> {
+    let mut args = vec!["terminal", "switch", "--terminal", handle];
+    if let Some(env_name) = clean_env_opt(env_sel) {
+        args.push("--environment");
+        args.push(env_name);
+    }
+    args.push("--json");
+    let _ = run_orca_json(&args)?;
     Ok(())
 }
 
@@ -330,6 +552,74 @@ pub fn read_orca_terminal_text(handle: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     Ok(text.to_string())
+}
+
+pub fn parse_orca_search_json(raw: &str) -> Vec<OrcaSearchHit> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let arr = val
+        .get("result")
+        .and_then(|r| r.get("hits").or_else(|| r.get("results")).or_else(|| r.get("sessions")))
+        .and_then(|v| v.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .map(|item| OrcaSearchHit {
+            session_id: item
+                .get("sessionId")
+                .or_else(|| item.get("conversationId"))
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            agent: item
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or("agy")
+                .to_string(),
+            title: item
+                .get("title")
+                .or_else(|| item.get("workspaceName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Session")
+                .to_string(),
+            snippet: item
+                .get("snippet")
+                .or_else(|| item.get("preview"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(140)
+                .collect(),
+            updated_at: item
+                .get("updatedAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            workspace: item
+                .get("path")
+                .or_else(|| item.get("workspace"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect()
+}
+
+pub fn search_orca_sessions(query: &str, env_sel: Option<&str>) -> Result<Vec<OrcaSearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["search", q, "--limit", "15", "--json"];
+    if let Some(env_name) = clean_env_opt(env_sel) {
+        args.splice(4..4, ["--environment", env_name]);
+    }
+    let stdout = run_orca_json(&args)?;
+    Ok(parse_orca_search_json(&stdout))
 }
 
 pub fn find_google_auth_url_in_text(text: &str) -> Option<String> {
@@ -374,6 +664,41 @@ mod tests {
         assert_eq!(st.antigravity_system_email.as_deref(), Some("one@gmail.com"));
         assert_eq!(st.claude_active_label.as_deref(), Some("work@example.com"));
         assert_eq!(st.known_antigravity_emails.len(), 2);
+    }
+
+    #[test]
+    fn parses_orca_live_agents_and_matches_terminal() {
+        let agents = r#"{
+            "ok": true,
+            "result": {
+                "agents": [{
+                    "orcaSessionId": "s-1",
+                    "kind": "terminal",
+                    "agent": "antigravity",
+                    "state": "working",
+                    "workspace": "main",
+                    "repo": "zSD",
+                    "paneKey": "tab1:leaf1",
+                    "updatedAt": 1000
+                }]
+            }
+        }"#;
+        let terms = r#"{
+            "ok": true,
+            "result": {
+                "terminals": [{
+                    "handle": "term_abc",
+                    "tabId": "tab1",
+                    "leafId": "leaf1",
+                    "connected": true,
+                    "writable": true
+                }]
+            }
+        }"#;
+        let list = parse_orca_agents_and_terminals_json(agents, Some(terms));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].terminal_handle.as_deref(), Some("term_abc"));
+        assert_eq!(list[0].state, "working");
     }
 
     #[test]

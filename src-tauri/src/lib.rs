@@ -1,7 +1,10 @@
 mod agy_cli;
 mod credentials;
+mod host_sync;
+mod mcp;
 mod models;
 mod orca;
+mod ota;
 mod statusline;
 mod telemetry;
 
@@ -25,15 +28,23 @@ use crate::credentials::{
     gemini_cli_dir, is_valid_account_color, load_vault, now_ms, read_native_agy_credential,
     reorder_vault_accounts, save_vault, write_native_agy_credential,
 };
+use crate::host_sync::{
+    detect_local_ipv4_hints, fetch_remote_host_snapshot, generate_pairing_token,
+    spawn_host_server_supervisor, HostServerState,
+};
+use crate::mcp::{check_zsd_mcp_status, install_zsd_mcp_servers};
 use crate::models::{
-    AccountSummary, AppSettings, DashboardState, OrcaAccountStatus, SignInFlowState,
+    AccountSummary, AppSettings, DashboardState, McpIntegrationStatus, OrcaAccountStatus,
+    OrcaEnvInfo, OrcaLiveAgent, OrcaSearchHit, OtaUpdateInfo, RemoteHostSnapshot, SignInFlowState,
     TelemetrySummary, VaultFileData,
 };
 use crate::orca::{
-    fetch_orca_account_status, find_active_antigravity_terminal, find_google_auth_url_in_text,
-    read_orca_terminal_text, select_orca_antigravity_account, send_to_orca_terminal,
-    OrcaTabAuthSession,
+    fetch_orca_account_status, fetch_orca_environments, fetch_orca_live_agents,
+    find_active_antigravity_terminal_in_env, find_google_auth_url_in_text, focus_orca_tab_in_env,
+    read_orca_terminal_text, search_orca_sessions, select_orca_antigravity_account,
+    send_to_orca_terminal, send_to_orca_terminal_in_env, OrcaTabAuthSession,
 };
+use crate::ota::{check_latest_ota, download_and_launch_ota};
 use crate::statusline::{is_orca_statusline_active, set_orca_statusline, write_statusline_cache};
 use crate::telemetry::TelemetryScanner;
 
@@ -51,6 +62,13 @@ struct SharedInner {
     agy_version: Option<String>,
     orca_detected: bool,
     orca_status: OrcaAccountStatus,
+    orca_environments: Vec<OrcaEnvInfo>,
+    orca_live_agents: Vec<OrcaLiveAgent>,
+    local_ips: Vec<String>,
+    remote_host: RemoteHostSnapshot,
+    mcp_status: McpIntegrationStatus,
+    ota_info: OtaUpdateInfo,
+    host_server: HostServerState,
     refreshing: bool,
     last_sync_ms: i64,
     sign_in_state: SignInFlowState,
@@ -75,6 +93,12 @@ pub struct AppSettingsPatch {
     pub font_scale: Option<f64>,
     pub session_step_limit: Option<u64>,
     pub sync_orca_on_switch: Option<bool>,
+    pub host_server_enabled: Option<bool>,
+    pub host_server_port: Option<u16>,
+    pub remote_host_name: Option<String>,
+    pub remote_host_url: Option<String>,
+    pub remote_host_token: Option<String>,
+    pub remote_orca_env: Option<String>,
 }
 
 fn pin_active_account_first(vault: &mut VaultFileData) {
@@ -90,14 +114,20 @@ fn pin_active_account_first(vault: &mut VaultFileData) {
 
 fn load_settings() -> AppSettings {
     let Ok(dir) = app_data_dir() else {
-        return AppSettings::default();
+        let mut d = AppSettings::default();
+        d.host_server_token = generate_pairing_token();
+        return d;
     };
     let path = dir.join("settings.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppSettings::default();
-    };
-    let mut settings = serde_json::from_str::<AppSettings>(&raw).unwrap_or_default();
+    let mut settings = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .unwrap_or_default();
     settings.orca_statusline_enabled = is_orca_statusline_active();
+    if settings.host_server_token.trim().is_empty() {
+        settings.host_server_token = generate_pairing_token();
+        save_settings(&settings);
+    }
     settings
 }
 
@@ -163,6 +193,13 @@ fn build_dashboard_state(inner: &SharedInner) -> DashboardState {
         agy_version: inner.agy_version.clone(),
         orca_detected: inner.orca_detected,
         orca_status: inner.orca_status.clone(),
+        orca_environments: inner.orca_environments.clone(),
+        orca_live_agents: inner.orca_live_agents.clone(),
+        local_ips: inner.local_ips.clone(),
+        remote_host: inner.remote_host.clone(),
+        mcp_status: inner.mcp_status.clone(),
+        ota_info: inner.ota_info.clone(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         refreshing: inner.refreshing,
         last_sync_ms: inner.last_sync_ms,
     };
@@ -183,19 +220,20 @@ fn emit_sign_in_state(app: &AppHandle, state: &AppState) {
     }
 }
 
-fn apply_window_mode(app: &AppHandle, settings: &AppSettings) {
+fn apply_window_mode(app: &AppHandle, settings: &AppSettings, force_resize: bool) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(settings.pinned);
         let _ = win.set_visible_on_all_workspaces(settings.pinned);
-        let scale = settings.font_scale.clamp(0.85, 1.6).max(1.0);
-        let (base_w, base_h) = if settings.compact_mode {
-            (360.0, 300.0)
-        } else {
-            (412.0, 560.0)
-        };
-        let w = (base_w * (1.0 + (scale - 1.0) * 0.65)).min(760.0);
-        let h = (base_h * (1.0 + (scale - 1.0) * 0.55)).min(860.0);
-        let _ = win.set_size(LogicalSize::new(w, h));
+        if force_resize {
+            let (w, h) = if settings.compact_mode {
+                (360.0, 300.0)
+            } else {
+                let saved_w = settings.window_width.unwrap_or(436.0).clamp(320.0, 960.0);
+                let saved_h = settings.window_height.unwrap_or(580.0).clamp(360.0, 900.0);
+                (saved_w, saved_h)
+            };
+            let _ = win.set_size(LogicalSize::new(w, h));
+        }
     }
 }
 
@@ -209,6 +247,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
         guard.refreshing = true;
         guard.telemetry = guard.scanner.scan();
+        guard.host_server.update_telemetry(guard.telemetry.clone());
     }
     emit_state(app, state);
 
@@ -331,11 +370,36 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     }
 
     let next_orca = fetch_orca_account_status();
+    let (remote_url, remote_token, orca_env) = state
+        .inner
+        .lock()
+        .map(|g| {
+            (
+                g.settings.remote_host_url.clone(),
+                g.settings.remote_host_token.clone(),
+                g.settings.remote_orca_env.clone(),
+            )
+        })
+        .unwrap_or_default();
+
+    let next_envs = fetch_orca_environments();
+    let env_opt = if orca_env.trim().is_empty() {
+        None
+    } else {
+        Some(orca_env.as_str())
+    };
+    let next_agents = fetch_orca_live_agents(env_opt);
+    let next_remote = fetch_remote_host_snapshot(&remote_url, &remote_token);
+    let next_mcp = check_zsd_mcp_status();
 
     let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
     pin_active_account_first(&mut guard.vault);
     let _ = save_vault(&guard.vault);
     guard.orca_status = next_orca;
+    guard.orca_environments = next_envs;
+    guard.orca_live_agents = next_agents;
+    guard.remote_host = next_remote;
+    guard.mcp_status = next_mcp;
     if guard.orca_status.connected {
         guard.orca_detected = true;
     }
@@ -489,7 +553,7 @@ async fn orca_quick_switch_tab(
         if known && !email.is_empty() {
             let _ = select_orca_antigravity_account(&email);
         }
-        let term = find_active_antigravity_terminal()?;
+        let term = find_active_antigravity_terminal_in_env(None)?;
         let _ = send_to_orca_terminal(&term.handle, "\x03", false);
         std::thread::sleep(Duration::from_millis(120));
         let _ = send_to_orca_terminal(&term.handle, "\x04", false);
@@ -527,7 +591,7 @@ async fn orca_tab_logout_auth(
         if known && !email.is_empty() {
             let _ = select_orca_antigravity_account(&email);
         }
-        let term = find_active_antigravity_terminal()?;
+        let term = find_active_antigravity_terminal_in_env(None)?;
         send_to_orca_terminal(&term.handle, "/logout", true)?;
 
         let mut found_url: Option<String> = None;
@@ -684,8 +748,12 @@ async fn update_settings(
     state: State<'_, AppState>,
     patch: AppSettingsPatch,
 ) -> Result<DashboardState, String> {
-    let (out, next_settings) = {
+    let (out, next_settings, compact_toggled, should_fetch_remote) = {
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let prev_compact = guard.settings.compact_mode;
+        let prev_remote_url = guard.settings.remote_host_url.clone();
+        let prev_remote_tok = guard.settings.remote_host_token.clone();
+
         if let Some(tone) = patch.tone {
             if matches!(
                 tone.as_str(),
@@ -721,12 +789,69 @@ async fn update_settings(
         if let Some(sync_orca) = patch.sync_orca_on_switch {
             guard.settings.sync_orca_on_switch = sync_orca;
         }
+        if let Some(host_en) = patch.host_server_enabled {
+            guard.settings.host_server_enabled = host_en;
+        }
+        if let Some(port) = patch.host_server_port {
+            if port >= 1024 {
+                guard.settings.host_server_port = port;
+            }
+        }
+        if let Some(r_name) = patch.remote_host_name {
+            let trimmed = r_name.trim().to_string();
+            if !trimmed.is_empty() {
+                guard.settings.remote_host_name = trimmed;
+            }
+        }
+        if let Some(r_url) = patch.remote_host_url {
+            guard.settings.remote_host_url = r_url.trim().to_string();
+        }
+        if let Some(r_tok) = patch.remote_host_token {
+            guard.settings.remote_host_token = r_tok.trim().to_string();
+        }
+        if let Some(r_env) = patch.remote_orca_env {
+            guard.settings.remote_orca_env = r_env.trim().to_string();
+        }
+
+        guard.host_server.update_config(
+            guard.settings.host_server_enabled,
+            guard.settings.host_server_port,
+            guard.settings.host_server_token.clone(),
+        );
+
+        let remote_changed = prev_remote_url != guard.settings.remote_host_url
+            || prev_remote_tok != guard.settings.remote_host_token;
+        if guard.settings.remote_host_url.is_empty() {
+            guard.remote_host = RemoteHostSnapshot::default();
+        }
+
         save_settings(&guard.settings);
         let settings_copy = guard.settings.clone();
-        (build_dashboard_state(&guard), settings_copy)
+        (
+            build_dashboard_state(&guard),
+            settings_copy,
+            prev_compact != guard.settings.compact_mode,
+            remote_changed && !guard.settings.remote_host_url.is_empty(),
+        )
     };
-    apply_window_mode(&app, &next_settings);
+    apply_window_mode(&app, &next_settings, compact_toggled);
     let _ = app.emit("zsd://state", out.clone());
+
+    if should_fetch_remote {
+        let app_r = app.clone();
+        let state_r = state.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let snap = fetch_remote_host_snapshot(
+                &next_settings.remote_host_url,
+                &next_settings.remote_host_token,
+            );
+            if let Ok(mut g) = state_r.inner.lock() {
+                g.remote_host = snap;
+            }
+            emit_state(&app_r, &state_r);
+        });
+    }
+
     Ok(out)
 }
 
@@ -738,9 +863,320 @@ async fn toggle_pin(app: AppHandle, state: State<'_, AppState>) -> Result<Dashbo
         save_settings(&guard.settings);
         (build_dashboard_state(&guard), guard.settings.clone())
     };
-    apply_window_mode(&app, &next_settings);
+    apply_window_mode(&app, &next_settings, false);
     let _ = app.emit("zsd://state", out.clone());
     Ok(out)
+}
+
+#[tauri::command]
+async fn refresh_remote_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DashboardState, String> {
+    let (url, token, orca_env) = {
+        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        (
+            guard.settings.remote_host_url.clone(),
+            guard.settings.remote_host_token.clone(),
+            guard.settings.remote_orca_env.clone(),
+        )
+    };
+    let state_c = state.inner().clone();
+    let app_c = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = fetch_remote_host_snapshot(&url, &token);
+        let envs = fetch_orca_environments();
+        let env_opt = if orca_env.trim().is_empty() {
+            None
+        } else {
+            Some(orca_env.as_str())
+        };
+        let agents = fetch_orca_live_agents(env_opt);
+        let out = {
+            let mut guard = state_c.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            guard.remote_host = snap;
+            guard.orca_environments = envs;
+            guard.orca_live_agents = agents;
+            build_dashboard_state(&guard)
+        };
+        let _ = app_c.emit("zsd://state", out.clone());
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("Remote refresh join failed: {e}"))?
+}
+
+#[tauri::command]
+async fn regenerate_host_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DashboardState, String> {
+    let out = {
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        guard.settings.host_server_token = generate_pairing_token();
+        guard.host_server.update_config(
+            guard.settings.host_server_enabled,
+            guard.settings.host_server_port,
+            guard.settings.host_server_token.clone(),
+        );
+        save_settings(&guard.settings);
+        build_dashboard_state(&guard)
+    };
+    let _ = app.emit("zsd://state", out.clone());
+    Ok(out)
+}
+
+#[tauri::command]
+async fn resume_session_in_orca(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    source: String,
+    mode: String,
+    orca_env: Option<String>,
+    terminal_handle: Option<String>,
+) -> Result<String, String> {
+    let sid = session_id.trim().to_string();
+    if sid.is_empty() {
+        return Err("Phiên này không có ID hợp lệ để mở lại.".to_string());
+    }
+    let is_safe_id = sid
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !is_safe_id {
+        return Err("Session ID chứa ký tự không hợp lệ.".to_string());
+    }
+
+    let default_env = state
+        .inner
+        .lock()
+        .map(|g| g.settings.remote_orca_env.clone())
+        .unwrap_or_default();
+
+    let effective_env = orca_env
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if default_env.trim().is_empty() {
+                None
+            } else {
+                Some(default_env)
+            }
+        });
+
+    let app_c = app.clone();
+    let state_c = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let env_ref = effective_env.as_deref();
+        let (handle, title) = if let Some(h) = terminal_handle.filter(|s| !s.trim().is_empty()) {
+            (h, "ORCA Tab".to_string())
+        } else {
+            let term = find_active_antigravity_terminal_in_env(env_ref)?;
+            (term.handle, term.title)
+        };
+
+        let _ = focus_orca_tab_in_env(env_ref, &handle);
+
+        if mode == "slash" && source != "claude-code" {
+            let cmd = format!("/resume {sid}");
+            send_to_orca_terminal_in_env(env_ref, &handle, &cmd, true)?;
+        } else {
+            let _ = send_to_orca_terminal_in_env(env_ref, &handle, "\x03", false);
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = send_to_orca_terminal_in_env(env_ref, &handle, "\x04", false);
+            std::thread::sleep(Duration::from_millis(650));
+            let launch_cmd = if source == "claude-code" {
+                format!("claude --resume {sid}")
+            } else {
+                format!("agy --conversation {sid}")
+            };
+            send_to_orca_terminal_in_env(env_ref, &handle, &launch_cmd, true)?;
+        }
+
+        let next_agents = fetch_orca_live_agents(env_ref);
+        if let Ok(mut g) = state_c.inner.lock() {
+            g.orca_live_agents = next_agents;
+        }
+        emit_state(&app_c, &state_c);
+        Ok(format!("Đã mở phiên {sid} lên tab {title}"))
+    })
+    .await
+    .map_err(|e| format!("Resume task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn focus_orca_agent_tab(
+    terminal_handle: String,
+    orca_env: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        focus_orca_tab_in_env(orca_env.as_deref(), &terminal_handle)
+    })
+    .await
+    .map_err(|e| format!("Focus tab join failed: {e}"))?
+}
+
+#[tauri::command]
+async fn send_orca_tab_command(
+    terminal_handle: String,
+    command_text: String,
+    orca_env: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        send_to_orca_terminal_in_env(orca_env.as_deref(), &terminal_handle, &command_text, true)
+    })
+    .await
+    .map_err(|e| format!("Send command join failed: {e}"))?
+}
+
+#[tauri::command]
+async fn orca_smart_handoff_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    terminal_handle: String,
+    orca_env: Option<String>,
+) -> Result<DashboardState, String> {
+    let best_id = {
+        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let active_id = guard.vault.selected_account_id.as_deref();
+        guard
+            .vault
+            .accounts
+            .iter()
+            .filter(|a| Some(a.id.as_str()) != active_id)
+            .max_by(|a, b| {
+                let min_pct = |acc: &crate::models::StoredAccount| {
+                    acc.last_quota
+                        .as_ref()
+                        .filter(|q| q.status == "ok")
+                        .and_then(|q| {
+                            q.groups
+                                .iter()
+                                .flat_map(|g| g.buckets.iter())
+                                .map(|bk| bk.remaining_pct)
+                                .min_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal))
+                        })
+                        .unwrap_or(-1.0)
+                };
+                min_pct(a)
+                    .partial_cmp(&min_pct(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|a| a.id.clone())
+            .ok_or_else(|| "Cần ít nhất 2 tài khoản trong Vault để handoff tự động.".to_string())?
+    };
+
+    let (email, creds, known) = {
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let (creds, email) = guard
+            .vault
+            .accounts
+            .iter()
+            .find(|a| a.id == best_id)
+            .map(|a| (a.credentials_json.clone(), a.email.clone()))
+            .ok_or_else(|| "Account not found".to_string())?;
+        write_native_agy_credential(&creds)?;
+        guard.vault.selected_account_id = Some(best_id.clone());
+        pin_active_account_first(&mut guard.vault);
+        save_vault(&guard.vault)?;
+        let known = guard
+            .orca_status
+            .known_antigravity_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&email));
+        (email, creds, known)
+    };
+
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = write_native_agy_credential(&creds);
+        if known && !email.is_empty() {
+            let _ = select_orca_antigravity_account(&email);
+        }
+        let env_ref = orca_env.as_deref();
+        let _ = focus_orca_tab_in_env(env_ref, &terminal_handle);
+        let _ = send_to_orca_terminal_in_env(env_ref, &terminal_handle, "\x03", false);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = send_to_orca_terminal_in_env(env_ref, &terminal_handle, "\x04", false);
+        std::thread::sleep(Duration::from_millis(650));
+        send_to_orca_terminal_in_env(env_ref, &terminal_handle, "agy --continue", true)?;
+        run_refresh_sync(&app_clone, &state_clone, &best_id)
+    })
+    .await
+    .map_err(|e| format!("Smart handoff failed: {e}"))?
+}
+
+#[tauri::command]
+async fn search_orca_sessions_cmd(
+    query: String,
+    orca_env: Option<String>,
+) -> Result<Vec<OrcaSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_orca_sessions(&query, orca_env.as_deref()))
+        .await
+        .map_err(|e| format!("Search join failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_zsd_mcp_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DashboardState, String> {
+    let app_c = app.clone();
+    let state_c = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let next_mcp = install_zsd_mcp_servers()?;
+        let out = {
+            let mut guard = state_c.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            guard.mcp_status = next_mcp;
+            build_dashboard_state(&guard)
+        };
+        let _ = app_c.emit("zsd://state", out.clone());
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("MCP install failed: {e}"))?
+}
+
+#[tauri::command]
+async fn check_ota_update_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DashboardState, String> {
+    let app_c = app.clone();
+    let state_c = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let info = check_latest_ota();
+        let out = {
+            let mut guard = state_c.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            guard.ota_info = info;
+            build_dashboard_state(&guard)
+        };
+        let _ = app_c.emit("zsd://state", out.clone());
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("OTA check join failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_ota_update_cmd(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<bool, String> {
+    let should_exit = tauri::async_runtime::spawn_blocking(move || {
+        download_and_launch_ota(&download_url, &asset_name)
+    })
+    .await
+    .map_err(|e| format!("OTA install join failed: {e}"))??;
+
+    if should_exit {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            app.exit(0);
+        });
+    }
+    Ok(should_exit)
 }
 
 #[tauri::command]
@@ -966,6 +1402,7 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
         let mut last_telemetry_scan = Instant::now() - Duration::from_secs(10);
         let mut pending_turn_probe_at: Option<Instant> = None;
         let mut last_inactive_sync = Instant::now();
+        let mut last_remote_poll = Instant::now();
 
         loop {
             match rx.recv_timeout(Duration::from_millis(900)) {
@@ -988,6 +1425,7 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                         last_telemetry_scan = Instant::now();
                         let auto_turn = if let Ok(mut guard) = state.inner.lock() {
                             guard.telemetry = guard.scanner.scan();
+                            guard.host_server.update_telemetry(guard.telemetry.clone());
                             let active = guard.telemetry.active_sessions;
                             if touches_agy && active == 0 && guard.settings.auto_refresh_on_turn {
                                 pending_turn_probe_at = Some(Instant::now() + Duration::from_secs(4));
@@ -1009,6 +1447,41 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                             let _ = run_refresh_sync(&app, &state, "active");
                         }
                     }
+
+                    // Periodic lightweight poll (12s) for Remote Tailscale Host & Live ORCA Agents
+                    if last_remote_poll.elapsed() >= Duration::from_secs(12) {
+                        last_remote_poll = Instant::now();
+                        let (r_url, r_tok, orca_env) = state
+                            .inner
+                            .lock()
+                            .map(|g| {
+                                (
+                                    g.settings.remote_host_url.clone(),
+                                    g.settings.remote_host_token.clone(),
+                                    g.settings.remote_orca_env.clone(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        let env_opt = if orca_env.trim().is_empty() {
+                            None
+                        } else {
+                            Some(orca_env.as_str())
+                        };
+                        let live_agents = fetch_orca_live_agents(env_opt);
+                        let remote_snap = if !r_url.trim().is_empty() {
+                            Some(fetch_remote_host_snapshot(&r_url, &r_tok))
+                        } else {
+                            None
+                        };
+                        if let Ok(mut guard) = state.inner.lock() {
+                            guard.orca_live_agents = live_agents;
+                            if let Some(snap) = remote_snap {
+                                guard.remote_host = snap;
+                            }
+                        }
+                        emit_state(&app, &state);
+                    }
+
                     let mins = state
                         .inner
                         .lock()
@@ -1031,6 +1504,10 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
     });
 }
 
+pub fn run_mcp() {
+    mcp::run_mcp_stdio_server();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut vault = load_vault().unwrap_or_default();
@@ -1045,6 +1522,23 @@ pub fn run() {
     let telemetry = scanner.scan();
     let orca_status = fetch_orca_account_status();
     let orca_detected = detect_orca_installed() || orca_status.connected;
+    let orca_environments = fetch_orca_environments();
+    let env_opt = if settings.remote_orca_env.trim().is_empty() {
+        None
+    } else {
+        Some(settings.remote_orca_env.as_str())
+    };
+    let orca_live_agents = fetch_orca_live_agents(env_opt);
+    let local_ips = detect_local_ipv4_hints();
+    let mcp_status = check_zsd_mcp_status();
+
+    let host_server = HostServerState::new(
+        settings.host_server_enabled,
+        settings.host_server_port,
+        settings.host_server_token.clone(),
+        telemetry.clone(),
+    );
+    spawn_host_server_supervisor(host_server.clone());
 
     let shared = AppState {
         inner: Arc::new(Mutex::new(SharedInner {
@@ -1055,6 +1549,16 @@ pub fn run() {
             agy_version: get_agy_version(),
             orca_detected,
             orca_status,
+            orca_environments,
+            orca_live_agents,
+            local_ips,
+            remote_host: RemoteHostSnapshot::default(),
+            mcp_status,
+            ota_info: OtaUpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                ..Default::default()
+            },
+            host_server,
             refreshing: false,
             last_sync_ms: 0,
             sign_in_state: SignInFlowState {
@@ -1068,6 +1572,7 @@ pub fn run() {
         probe_lock: Arc::new(Mutex::new(())),
     };
 
+    let state_setup = shared.clone();
     tauri::Builder::default()
         .manage(shared.clone())
         .setup(move |app| {
@@ -1083,7 +1588,7 @@ pub fn run() {
 
             let tray_icon = tauri::include_image!("icons/tray.png");
             let app_handle = app.handle().clone();
-            let state_for_menu = shared.clone();
+            let state_for_menu = state_setup.clone();
 
             let _tray = TrayIconBuilder::new()
                 .icon_templated(tray_icon)
@@ -1126,7 +1631,7 @@ pub fn run() {
                             if let Ok(mut guard) = st_c.inner.lock() {
                                 guard.settings.pinned = !guard.settings.pinned;
                                 save_settings(&guard.settings);
-                                apply_window_mode(&app_c, &guard.settings);
+                                apply_window_mode(&app_c, &guard.settings, false);
                             }
                             emit_state(&app_c, &st_c);
                         });
@@ -1152,22 +1657,57 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            apply_window_mode(&app_handle, &settings);
+            apply_window_mode(&app_handle, &settings, true);
 
-            // Initial non-blocking active quota fetch on startup
+            // Initial non-blocking active quota fetch + background OTA check on startup
             let app_boot = app.handle().clone();
-            let state_boot = shared.clone();
+            let state_boot = state_setup.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = run_refresh_sync(&app_boot, &state_boot, "active");
+                let ota = check_latest_ota();
+                if let Ok(mut g) = state_boot.inner.lock() {
+                    g.ota_info = ota;
+                }
+                emit_state(&app_boot, &state_boot);
             });
 
-            spawn_background_watcher(app.handle().clone(), shared.clone());
+            spawn_background_watcher(app.handle().clone(), state_setup.clone());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+        .on_window_event({
+            let state_win = shared.clone();
+            move |window, event| match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                tauri::WindowEvent::Resized(phys) => {
+                    if phys.width > 200 && phys.height > 200 {
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let lw = (phys.width as f64 / scale).round();
+                        let lh = (phys.height as f64 / scale).round();
+                        if let Ok(mut guard) = state_win.inner.lock() {
+                            if !guard.settings.compact_mode {
+                                let changed = guard
+                                    .settings
+                                    .window_width
+                                    .map(|w| (w - lw).abs() > 2.0)
+                                    .unwrap_or(true)
+                                    || guard
+                                        .settings
+                                        .window_height
+                                        .map(|h| (h - lh).abs() > 2.0)
+                                        .unwrap_or(true);
+                                if changed {
+                                    guard.settings.window_width = Some(lw);
+                                    guard.settings.window_height = Some(lh);
+                                    save_settings(&guard.settings);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1184,6 +1724,16 @@ pub fn run() {
             refresh_quota,
             update_settings,
             toggle_pin,
+            refresh_remote_host,
+            regenerate_host_token,
+            resume_session_in_orca,
+            focus_orca_agent_tab,
+            send_orca_tab_command,
+            orca_smart_handoff_tab,
+            search_orca_sessions_cmd,
+            install_zsd_mcp_cmd,
+            check_ota_update_cmd,
+            install_ota_update_cmd,
             get_sign_in_state,
             start_google_sign_in,
             submit_google_sign_in_code,

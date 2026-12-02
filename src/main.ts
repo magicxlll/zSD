@@ -14,14 +14,16 @@ import type {
   AccountColorId,
   AccountSummary,
   DashboardState,
+  OrcaSearchHit,
   OrcaTabAuthSession,
   QuotaBucket,
   SessionStat,
   SignInFlowState,
+  TelemetrySummary,
   ToneId,
 } from "./types";
 
-type TabId = "quota" | "tokens" | "settings";
+type TabId = "quota" | "tokens" | "remote" | "settings";
 
 const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
   { id: "technical", name: "Technical", desc: "Obsidian slate · Matte steel" },
@@ -53,14 +55,15 @@ let state: DashboardState | null = null;
 let signInState: SignInFlowState = { active: false, phase: "idle", authUrl: null, message: null };
 let activeTab: TabId = "quota";
 let toastMessage: string | null = null;
+let toastIsOk = false;
 let toastTimer: number | null = null;
 let switchingAccountId: string | null = null;
 let isDraggingAccount = false;
 let pendingState: DashboardState | null = null;
-const tabScrollTop: Record<TabId, number> = { quota: 0, tokens: 0, settings: 0 };
+const tabScrollTop: Record<TabId, number> = { quota: 0, tokens: 0, remote: 0, settings: 0 };
 
 let modalOpen = false;
-let modalMode: "add" | "rename" | "orca" = "add";
+let modalMode: "add" | "rename" | "orca" | "resume" = "add";
 let renameTargetId = "";
 let renameValue = "";
 let renameColor: AccountColorId = "cobalt";
@@ -72,6 +75,18 @@ let orcaCodeValue = "";
 let modalCodeValue = "";
 let modalCodeError = "";
 let modalBusy = false;
+
+let resumeSessionId = "";
+let resumeSessionTitle = "";
+let resumeSessionSource = "agy-cli";
+let resumeSelectedEnv = "";
+
+let localSearchQuery = "";
+let localSearchHits: OrcaSearchHit[] = [];
+let remoteSearchQuery = "";
+let remoteSearchHits: OrcaSearchHit[] = [];
+let searchBusy = false;
+let otaInstalling = false;
 
 const rootEl = document.getElementById("app") as HTMLDivElement;
 
@@ -198,8 +213,9 @@ function computeQuotaTokenEstimate(acc: AccountSummary, b: QuotaBucket): string 
   return `Chưa có turn cục bộ trong ${windowLabel}`;
 }
 
-function showToast(msg: string) {
+function showToast(msg: string, isOk = false) {
   toastMessage = msg;
+  toastIsOk = isOk;
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastMessage = null;
@@ -215,7 +231,9 @@ function renderToast() {
     slot.innerHTML = "";
     return;
   }
-  slot.innerHTML = `<div class="toast" role="alert"><span>Lỗi: ${esc(toastMessage)}</span><button type="button" class="icon-btn" id="toast-close" aria-label="Đóng thông báo">${icon("x")}</button></div>`;
+  const prefix = toastIsOk ? "" : "Lỗi: ";
+  const borderStyle = toastIsOk ? 'style="border-color: var(--color-ok)"' : "";
+  slot.innerHTML = `<div class="toast" role="alert" ${borderStyle}><span>${esc(prefix + toastMessage)}</span><button type="button" class="icon-btn" id="toast-close" aria-label="Đóng thông báo">${icon("x")}</button></div>`;
   document.getElementById("toast-close")?.addEventListener("click", () => {
     toastMessage = null;
     renderToast();
@@ -483,10 +501,11 @@ function renderQuotaPanel(): string {
   `;
 }
 
-function renderTokensPanel(): string {
-  if (!state) return "";
-  const t = state.telemetry;
-  const stepLimit = state.settings.sessionStepLimit || 800;
+function renderSharedTelemetryBlocks(
+  t: TelemetrySummary,
+  stepLimit: number,
+  defaultEnv: string
+): string {
   const fiveHTotal = t.fiveHourInputTokens + t.fiveHourCacheReadTokens + t.fiveHourOutputTokens;
   const weekTotal = t.weekInputTokens + t.weekCacheReadTokens + t.weekOutputTokens;
 
@@ -540,11 +559,24 @@ function renderTokensPanel(): string {
                   </span>
                 </td>
                 <td class="num">${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}</td>
+                <td class="num">
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    data-action="open-resume-modal"
+                    data-sid="${esc(s.conversationId)}"
+                    data-title="${esc(s.title)}"
+                    data-source="${esc(s.source || "agy-cli")}"
+                    data-env="${esc(defaultEnv)}"
+                    aria-label="Mở phiên ${esc(s.title)} lên tab ORCA"
+                    title="Mở /resume lên tab ORCA"
+                  >${icon("playerPlay")}</button>
+                </td>
               </tr>
             `;
           })
           .join("")
-      : `<tr><td colspan="3" class="quota-note">Chưa ghi nhận phiên chạy nào trong ~/.gemini/antigravity-cli hoặc ~/.claude.</td></tr>`;
+      : `<tr><td colspan="4" class="quota-note">Chưa ghi nhận phiên chạy nào.</td></tr>`;
 
   const stepSummaryBadge =
     highStepCount > 0
@@ -552,68 +584,221 @@ function renderTokensPanel(): string {
       : `<span class="pill pill--active">${icon("check")} Step tối ưu (&lt;${stepLimit})</span>`;
 
   return `
+    <div class="model-strip">
+      <div class="model-chip">
+        <span class="model-chip__k">Claude Code Model</span>
+        <span class="model-chip__v" title="${esc(t.claudeActiveModel || "—")}">${esc(t.claudeActiveModel || "Chưa thiết lập")}</span>
+      </div>
+      <div class="model-chip">
+        <span class="model-chip__k">AGY CLI Model</span>
+        <span class="model-chip__v" title="${esc(t.agyActiveModel || "—")}">${esc(t.agyActiveModel || "Chưa thiết lập")}</span>
+      </div>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-cell">
+        <span class="kpi-cell__label">Cửa sổ 5 Giờ</span>
+        <span class="kpi-cell__val">${fmtTokens(fiveHTotal)}</span>
+        <span class="kpi-cell__sub">${t.fiveHourTurns} turns</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-cell__label">Cửa sổ 7 Ngày</span>
+        <span class="kpi-cell__val">${fmtTokens(weekTotal)}</span>
+        <span class="kpi-cell__sub">${t.weekTurns} turns</span>
+      </div>
+      <div class="kpi-cell">
+        <span class="kpi-cell__label">Cache Hit</span>
+        <span class="kpi-cell__val">${t.cacheHitPct.toFixed(1)}%</span>
+        <span class="kpi-cell__sub">${t.activeSessions} active</span>
+      </div>
+    </div>
+
+    <section class="section-block">
+      <h2 class="section-block__title">Phân bổ theo model (7 ngày)</h2>
+      <table class="spec-table">
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th class="num">Turns</th>
+            <th class="num">In</th>
+            <th class="num">Cache</th>
+            <th class="num">Out</th>
+          </tr>
+        </thead>
+        <tbody>${modelRows}</tbody>
+      </table>
+    </section>
+
+    <section class="section-block">
+      <div class="row-between">
+        <h2 class="section-block__title">Phiên gần đây (Đèn hiệu Step)</h2>
+        ${stepSummaryBadge}
+      </div>
+      <table class="spec-table">
+        <thead>
+          <tr>
+            <th>Phiên</th>
+            <th class="num">Steps</th>
+            <th class="num">Tokens</th>
+            <th class="num">ORCA</th>
+          </tr>
+        </thead>
+        <tbody>${sessionRows}</tbody>
+      </table>
+    </section>
+  `;
+}
+
+function renderOrcaFleetBlock(envSelector: string): string {
+  if (!state) return "";
+  const agents = state.orcaLiveAgents;
+  const rows =
+    agents.length > 0
+      ? agents
+          .map((ag) => {
+            const stCls = ag.state === "working" ? "beacon--warn" : "beacon--ok";
+            const stTxt = ag.state === "working" ? "Running" : "Idle";
+            const handle = ag.terminalHandle || "";
+            const actions = handle
+              ? `
+                <div class="row-actions row-actions--tight">
+                  <button type="button" class="icon-btn" data-action="focus-orca-tab" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" aria-label="Focus tab" title="Focus tab trong ORCA">${icon("focus2")}</button>
+                  <button type="button" class="btn" data-action="send-orca-compact" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" title="Gửi /compact lên tab này">/compact</button>
+                  <button type="button" class="icon-btn" data-action="smart-handoff-tab" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" aria-label="Đổi sang tài khoản nhiều quota nhất" title="Đổi sang TK dư nhiều % nhất & continue">${icon("bolt")}</button>
+                </div>
+              `
+              : `<span class="pill">No PTY</span>`;
+
+            return `
+              <div class="fleet-row">
+                <div class="fleet-row__info">
+                  <div class="fleet-row__title">
+                    <span class="beacon ${stCls}" aria-hidden="true"></span>
+                    <span>${esc(ag.repo || ag.agent)}</span>
+                    <span class="pill">${esc(ag.agent)} · ${esc(stTxt)}</span>
+                  </div>
+                  <span class="fleet-row__sub">${esc(ag.workspace || ag.title || "ORCA tab")}</span>
+                </div>
+                ${actions}
+              </div>
+            `;
+          })
+          .join("")
+      : `<p class="quota-note">Không có agent ORCA nào đang mở.</p>`;
+
+  return `
+    <section class="section-block">
+      <div class="row-between">
+        <h2 class="section-block__title">ORCA Agents Live (${agents.length})</h2>
+        <button type="button" class="btn" data-action="refresh-remote">${icon("refresh")} Làm mới</button>
+      </div>
+      ${rows}
+    </section>
+  `;
+}
+
+function renderSearchBlock(
+  scope: "local" | "remote",
+  query: string,
+  hits: OrcaSearchHit[],
+  envSelector: string
+): string {
+  const inputId = scope === "local" ? "local-search-input" : "remote-search-input";
+  const rows =
+    hits.length > 0
+      ? hits
+          .map(
+            (h) => `
+          <div class="fleet-row">
+            <div class="fleet-row__info">
+              <div class="fleet-row__title">
+                <span class="pill pill--source">${esc(h.agent)}</span>
+                <span>${esc(h.title)}</span>
+              </div>
+              <span class="fleet-row__sub">${esc(h.snippet || h.workspace)}</span>
+            </div>
+            ${
+              h.sessionId
+                ? `<button type="button" class="icon-btn" data-action="open-resume-modal" data-sid="${esc(h.sessionId)}" data-title="${esc(h.title)}" data-source="${esc(h.agent === "claude" ? "claude-code" : "agy-cli")}" data-env="${esc(envSelector)}" title="Mở trên ORCA">${icon("playerPlay")}</button>`
+                : ""
+            }
+          </div>
+        `
+          )
+          .join("")
+      : "";
+
+  return `
+    <section class="section-block">
+      <h2 class="section-block__title">Tìm kiếm phiên ORCA${envSelector ? ` (${esc(envSelector)})` : ""}</h2>
+      <div class="search-bar">
+        <input type="text" class="text-input" id="${inputId}" placeholder="Nhập từ khoá trong hội thoại…" value="${esc(query)}" />
+        <button type="button" class="btn" data-action="run-orca-search" data-scope="${scope}" data-env="${esc(envSelector)}" ${searchBusy ? 'data-state="loading" disabled' : ""}>
+          ${icon("search")} Tìm
+        </button>
+      </div>
+      ${rows}
+    </section>
+  `;
+}
+
+function renderTokensPanel(): string {
+  if (!state) return "";
+  const stepLimit = state.settings.sessionStepLimit || 800;
+  return `
     <div class="panel-stack">
-      <div class="model-strip">
-        <div class="model-chip">
-          <span class="model-chip__k">Claude Code Model</span>
-          <span class="model-chip__v" title="${esc(t.claudeActiveModel || "—")}">${esc(t.claudeActiveModel || "Chưa thiết lập")}</span>
-        </div>
-        <div class="model-chip">
-          <span class="model-chip__k">AGY CLI Model</span>
-          <span class="model-chip__v" title="${esc(t.agyActiveModel || "—")}">${esc(t.agyActiveModel || "Chưa thiết lập")}</span>
-        </div>
-      </div>
+      ${renderSharedTelemetryBlocks(state.telemetry, stepLimit, "")}
+      ${renderOrcaFleetBlock(state.settings.remoteOrcaEnv || "")}
+      ${renderSearchBlock("local", localSearchQuery, localSearchHits, "")}
+    </div>
+  `;
+}
 
-      <div class="kpi-strip">
-        <div class="kpi-cell">
-          <span class="kpi-cell__label">Cửa sổ 5 Giờ</span>
-          <span class="kpi-cell__val">${fmtTokens(fiveHTotal)}</span>
-          <span class="kpi-cell__sub">${t.fiveHourTurns} turns</span>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-cell__label">Cửa sổ 7 Ngày</span>
-          <span class="kpi-cell__val">${fmtTokens(weekTotal)}</span>
-          <span class="kpi-cell__sub">${t.weekTurns} turns</span>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-cell__label">Cache Hit</span>
-          <span class="kpi-cell__val">${t.cacheHitPct.toFixed(1)}%</span>
-          <span class="kpi-cell__sub">${t.activeSessions} active</span>
-        </div>
-      </div>
+function renderRemoteHostPanel(): string {
+  if (!state) return "";
+  const s = state.settings;
+  const r = state.remoteHost;
+  const hostTitle = s.remoteHostName || "Mac M4";
+  const stepLimit = s.sessionStepLimit || 800;
 
-      <section class="section-block">
-        <h2 class="section-block__title">Phân bổ theo model (7 ngày)</h2>
-        <table class="spec-table">
-          <thead>
-            <tr>
-              <th>Model</th>
-              <th class="num">Turns</th>
-              <th class="num">In</th>
-              <th class="num">Cache</th>
-              <th class="num">Out</th>
-            </tr>
-          </thead>
-          <tbody>${modelRows}</tbody>
-        </table>
+  if (!s.remoteHostUrl.trim()) {
+    return `
+      <section class="empty-state">
+        <h2 class="empty-state__title">Chưa kết nối Host ${esc(hostTitle)} qua Tailscale</h2>
+        <p class="empty-state__desc">
+          Trên máy <strong>${esc(hostTitle)}</strong> (ví dụ <code>100.99.204.17</code>), mở <strong>zSD → Cài đặt → Kết nối Host từ xa</strong> và bật <strong>Host Server</strong>. Sau đó nhập IP + Token vào Cài đặt trên máy này để xem toàn bộ model, token và phiên của ${esc(hostTitle)} theo thời gian thực.
+        </p>
+        <button type="button" class="btn btn--primary" data-action="go-settings-remote">${icon("plugConnected")} Cấu hình kết nối ngay</button>
       </section>
+    `;
+  }
 
-      <section class="section-block">
-        <div class="row-between">
-          <h2 class="section-block__title">Phiên gần đây (Đèn hiệu Step)</h2>
-          ${stepSummaryBadge}
-        </div>
-        <table class="spec-table">
-          <thead>
-            <tr>
-              <th>Phiên</th>
-              <th class="num">Steps</th>
-              <th class="num">Tokens</th>
-            </tr>
-          </thead>
-          <tbody>${sessionRows}</tbody>
-        </table>
-      </section>
+  const statusBanner = `
+    <div class="orca-banner">
+      <div class="orca-banner__left">
+        <span class="beacon ${r.connected ? "beacon--ok" : "beacon--danger"}" aria-hidden="true"></span>
+        <span>${esc(hostTitle)}${r.hostName ? ` (${esc(r.hostName)})` : ""}:</span>
+        <span class="orca-banner__email">${esc(r.connected ? `Connected · ${fmtAge(r.fetchedAtMs)}` : r.error || "Offline")}</span>
+      </div>
+      <button type="button" class="btn" data-action="refresh-remote">${icon("refresh")} Sync</button>
+    </div>
+  `;
+
+  if (!r.telemetry) {
+    return `
+      <div class="panel-stack">
+        ${statusBanner}
+        <p class="quota-note">${esc(r.error || "Đang thử kết nối qua Tailscale… Kiểm tra Firewall / Token trên máy Host.")}</p>
+        ${renderSearchBlock("remote", remoteSearchQuery, remoteSearchHits, s.remoteOrcaEnv || "")}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="panel-stack">
+      ${statusBanner}
+      ${renderSharedTelemetryBlocks(r.telemetry, stepLimit, s.remoteOrcaEnv || "")}
+      ${renderSearchBlock("remote", remoteSearchQuery, remoteSearchHits, s.remoteOrcaEnv || "")}
     </div>
   `;
 }
@@ -621,6 +806,9 @@ function renderTokensPanel(): string {
 function renderSettingsPanel(): string {
   if (!state) return "";
   const s = state.settings;
+  const ota = state.otaInfo;
+  const mcp = state.mcpStatus;
+
   const tones = TONE_OPTIONS.map(
     (t) => `
       <button type="button" class="tone-option" data-action="set-tone" data-tone-id="${t.id}" aria-pressed="${s.tone === t.id ? "true" : "false"}">
@@ -664,10 +852,49 @@ function renderSettingsPanel(): string {
     })
     .join("");
 
+  const hostIpHint =
+    state.localIps.length > 0
+      ? `http://${state.localIps[0]}:${s.hostServerPort}`
+      : `http://<IP-Tailscale>:${s.hostServerPort}`;
+
+  const envOptions = [
+    `<option value="" ${!s.remoteOrcaEnv ? "selected" : ""}>ORCA Local (máy này)</option>`,
+    ...state.orcaEnvironments.map(
+      (e) =>
+        `<option value="${esc(e.id)}" ${s.remoteOrcaEnv === e.id || s.remoteOrcaEnv === e.name ? "selected" : ""}>${esc(e.name)} (${esc(e.id.slice(0, 8))})</option>`
+    ),
+  ].join("");
+
+  const otaStatusText = ota.error
+    ? ota.error
+    : ota.updateAvailable
+      ? `Có bản mới ${ota.latestVersion || ""} (${ota.assetName || "installer"})`
+      : ota.latestVersion
+        ? `Đang ở bản mới nhất (${ota.latestVersion})`
+        : `Phiên bản hiện tại: v${state.appVersion}`;
+
   return `
     <div class="panel-stack">
       <section class="section-block">
-        <h2 class="section-block__title">Hiển thị & Kích cỡ chữ</h2>
+        <h2 class="section-block__title">Cập nhật tự động (OTA · GitHub Releases)</h2>
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">Phiên bản zSD v${esc(state.appVersion)}</span>
+            <span class="setting-row__hint">${esc(otaStatusText)}</span>
+          </div>
+          <div class="row-actions row-actions--tight">
+            <button type="button" class="btn" data-action="check-ota">${icon("refresh")} Kiểm tra</button>
+            ${
+              ota.updateAvailable && ota.downloadUrl && ota.assetName
+                ? `<button type="button" class="btn btn--primary" data-action="install-ota" data-url="${esc(ota.downloadUrl)}" data-asset="${esc(ota.assetName)}" ${otaInstalling ? 'data-state="loading" disabled' : ""}>${icon("download")} ${otaInstalling ? "Đang tải…" : "Cập nhật ngay"}</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <h2 class="section-block__title">Hiển thị &amp; Kích cỡ chữ</h2>
         <div class="setting-row">
           <div class="setting-row__info">
             <span class="setting-row__label">Kích cỡ chữ giao diện (${Math.round((s.fontScale || 1.0) * 100)}%)</span>
@@ -698,11 +925,21 @@ function renderSettingsPanel(): string {
       </section>
 
       <section class="section-block">
-        <h2 class="section-block__title">ORCA & Đồng bộ thời gian thực</h2>
+        <h2 class="section-block__title">ORCA, MCP Server &amp; Đồng bộ</h2>
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <span class="setting-row__label">zSD MCP Server (<code>--mcp</code>)</span>
+            <span class="setting-row__hint">AGY: ${mcp.agyInstalled ? "Đã cài" : "Chưa cài"} · Claude Code: ${mcp.claudeInstalled ? "Đã cài" : "Chưa cài"}</span>
+          </div>
+          <button type="button" class="btn ${(mcp.agyInstalled || mcp.claudeInstalled) ? "btn--active" : "btn--primary"}" data-action="install-mcp">
+            ${icon("plugConnected")} ${(mcp.agyInstalled && mcp.claudeInstalled) ? "Cập nhật MCP" : "Cài MCP Server"}
+          </button>
+        </div>
+
         <div class="setting-row">
           <div class="setting-row__info">
             <span class="setting-row__label">StatusLine trong terminal ORCA</span>
-            <span class="setting-row__hint">Hiển thị % quota & tài khoản ngay dưới footer của <code>agy</code></span>
+            <span class="setting-row__hint">Hiển thị % quota &amp; tài khoản dưới footer của <code>agy</code></span>
           </div>
           <button type="button" class="btn ${s.orcaStatuslineEnabled ? "btn--active" : ""}" data-action="toggle-statusline" aria-pressed="${s.orcaStatuslineEnabled}">
             ${s.orcaStatuslineEnabled ? "Đang bật" : "Đang tắt"}
@@ -712,7 +949,7 @@ function renderSettingsPanel(): string {
         <div class="setting-row">
           <div class="setting-row__info">
             <span class="setting-row__label">Đồng bộ chuyển tài khoản sang ORCA</span>
-            <span class="setting-row__hint">Tự gọi <code>orca account select</code> khi bấm đổi tài khoản trong zSD</span>
+            <span class="setting-row__hint">Tự gọi <code>orca account select</code> khi bấm đổi tài khoản</span>
           </div>
           <button type="button" class="btn ${s.syncOrcaOnSwitch ? "btn--active" : ""}" data-action="toggle-sync-orca" aria-pressed="${s.syncOrcaOnSwitch}">
             ${s.syncOrcaOnSwitch ? "Bật" : "Tắt"}
@@ -743,9 +980,57 @@ function renderSettingsPanel(): string {
         </div>
       </section>
 
+      <section class="section-block" id="settings-remote-section">
+        <h2 class="section-block__title">Kết nối Host từ xa (Tailscale / LAN)</h2>
+
+        <div class="form-card">
+          <div class="row-between">
+            <div class="setting-row__info">
+              <span class="setting-row__label">${icon("server")} Chế độ Host (bật trên máy nhà Mac M4)</span>
+              <span class="setting-row__hint">Chỉ chia sẻ JSON phiên &amp; token (tuyệt đối không lộ credentials)</span>
+            </div>
+            <button type="button" class="btn ${s.hostServerEnabled ? "btn--active" : ""}" data-action="toggle-host-server" aria-pressed="${s.hostServerEnabled}">
+              ${s.hostServerEnabled ? "Đang bật" : "Đang tắt"}
+            </button>
+          </div>
+          <div class="mono-box">URL: ${esc(hostIpHint)} · Token: ${esc(s.hostServerToken)}</div>
+          <div class="row-actions row-actions--tight">
+            <button type="button" class="btn" data-action="copy-text" data-copy="${esc(hostIpHint)}" data-label="URL">${icon("copy")} Copy URL</button>
+            <button type="button" class="btn" data-action="copy-text" data-copy="${esc(s.hostServerToken)}" data-label="Token">${icon("copy")} Copy Token</button>
+            <button type="button" class="btn" data-action="regen-host-token">${icon("refresh")} Đổi Token</button>
+          </div>
+        </div>
+
+        <div class="form-card">
+          <span class="setting-row__label">${icon("plugConnected")} Đọc phiên từ máy Host (cấu hình trên PC công ty)</span>
+          <div class="form-grid-2">
+            <div class="field">
+              <label class="field__label" for="remote-name-input">Tên tab hiển thị</label>
+              <input type="text" id="remote-name-input" class="text-input" value="${esc(s.remoteHostName)}" placeholder="Mac M4" />
+            </div>
+            <div class="field">
+              <label class="field__label" for="remote-orca-env-select">ORCA Environment</label>
+              <select id="remote-orca-env-select" class="select-input">${envOptions}</select>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field__label" for="remote-url-input">Địa chỉ Host Tailscale / LAN</label>
+            <input type="text" id="remote-url-input" class="text-input" value="${esc(s.remoteHostUrl)}" placeholder="http://100.99.204.17:39471" />
+          </div>
+          <div class="field">
+            <label class="field__label" for="remote-token-input">Pairing Token</label>
+            <input type="password" id="remote-token-input" class="text-input" value="${esc(s.remoteHostToken)}" placeholder="Dán token từ Mac M4" />
+          </div>
+          <div class="row-between">
+            <span class="setting-row__hint">${state.remoteHost.connected ? "Đã kết nối thành công" : s.remoteHostUrl ? esc(state.remoteHost.error || "Chưa kết nối") : "Nhập URL và Token rồi lưu"}</span>
+            <button type="button" class="btn btn--primary" id="save-remote-btn">Lưu &amp; Kết nối</button>
+          </div>
+        </div>
+      </section>
+
       <section class="section-block" data-reorder-container="settings">
         <div class="row-between">
-          <h2 class="section-block__title">Quản lý & Sắp xếp tài khoản (${state.accounts.length})</h2>
+          <h2 class="section-block__title">Quản lý &amp; Sắp xếp tài khoản (${state.accounts.length})</h2>
           <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm</button>
         </div>
         ${accountRows || `<p class="quota-note">Chưa có tài khoản đã lưu.</p>`}
@@ -804,6 +1089,56 @@ function renderModalContent(): string {
             ${modalBusy ? "Đang lưu…" : "Lưu thay đổi"}
           </button>
         </div>
+      </div>
+    `;
+  }
+
+  if (modalMode === "resume") {
+    const envs = state?.orcaEnvironments || [];
+    const envOptions = [
+      `<option value="" ${!resumeSelectedEnv ? "selected" : ""}>ORCA Local (tab đang mở hiện tại)</option>`,
+      ...envs.map(
+        (e) =>
+          `<option value="${esc(e.id)}" ${resumeSelectedEnv === e.id || resumeSelectedEnv === e.name ? "selected" : ""}>Environment: ${esc(e.name)}</option>`
+      ),
+    ].join("");
+    const isClaude = resumeSessionSource === "claude-code";
+
+    return `
+      <div class="modal__head">
+        <h2 class="modal__title">Mở phiên lên tab ORCA</h2>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+      </div>
+      <div class="modal__body">
+        <p class="quota-note"><strong>${esc(resumeSessionTitle)}</strong></p>
+        <div class="mono-box">ID: ${esc(resumeSessionId)} · Source: ${esc(resumeSessionSource)}</div>
+        <div class="field">
+          <label class="field__label" for="resume-env-select">Đích ORCA Runtime</label>
+          <select id="resume-env-select" class="select-input">${envOptions}</select>
+        </div>
+
+        ${
+          !isClaude
+            ? `
+          <div class="orca-action-card">
+            <span class="orca-action-card__title">${icon("terminal2")} Gửi <code>/resume</code> lên tab agy đang mở</span>
+            <span class="orca-action-card__desc">Gửi trực tiếp lệnh <code>/resume ${esc(resumeSessionId.slice(0, 12))}…</code> vào tab Antigravity CLI đang mở sẵn trên ORCA.</span>
+            <button type="button" class="btn btn--primary" id="resume-slash-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+              ${modalBusy ? "Đang gửi…" : "Gửi /resume vào tab hiện hữu"}
+            </button>
+          </div>
+          `
+            : ""
+        }
+
+        <div class="orca-action-card">
+          <span class="orca-action-card__title">${icon("playerPlay")} Nạp thẳng bằng CLI (<code>${isClaude ? "claude --resume" : "agy --conversation"}</code>)</span>
+          <span class="orca-action-card__desc">Đóng prompt hiện tại trên tab ORCA và mở thẳng đúng phiên này ngay lập tức, không qua menu chọn.</span>
+          <button type="button" class="btn ${isClaude ? "btn--primary" : ""}" id="resume-relaunch-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+            ${modalBusy ? "Đang mở…" : `Chạy ${isClaude ? "claude --resume" : "agy --conversation"}`}
+          </button>
+        </div>
+        ${modalCodeError ? `<span class="field__helper field__helper--error">${esc(modalCodeError)}</span>` : ""}
       </div>
     `;
   }
@@ -920,13 +1255,20 @@ function renderModalContent(): string {
             <div class="row-between">
               <button type="button" class="btn" id="modal-cancel-signin-btn" ${modalBusy ? "disabled" : ""}>Huỷ</button>
               <button type="button" class="btn btn--primary" id="modal-submit-code-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
-                ${modalBusy ? "Đang xác nhận…" : "Xác nhận & Lưu"}
+                ${modalBusy ? "Đang xác nhận…" : "Xác nhận &amp; Lưu"}
               </button>
             </div>
           `
       }
     </div>
   `;
+}
+
+function isUserEditingInput(): boolean {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
 function render() {
@@ -948,16 +1290,22 @@ function render() {
 
   const stepLimit = s.sessionStepLimit || 800;
   const hasCriticalStep = state.telemetry.recentSessions.some((sess) => sess.stepCount >= stepLimit);
+  const remoteLabel = s.remoteHostName || "Mac M4";
 
   const mainHtml =
     activeTab === "quota"
       ? renderQuotaPanel()
       : activeTab === "tokens"
         ? renderTokensPanel()
-        : renderSettingsPanel();
+        : activeTab === "remote"
+          ? renderRemoteHostPanel()
+          : renderSettingsPanel();
 
   const agyLabel = state.agyVersion ? `agy ${state.agyVersion}` : "agy N/A";
   const syncLabel = state.refreshing ? "syncing…" : `sync ${fmtAge(state.lastSyncMs)}`;
+  const otaBadge = state.otaInfo.updateAvailable
+    ? ` · Update ${state.otaInfo.latestVersion || ""}`
+    : "";
 
   rootEl.innerHTML = `
     <div class="shell">
@@ -983,6 +1331,7 @@ function render() {
         <div class="tablist" role="tablist" aria-label="Chế độ xem zSD">
           <button type="button" role="tab" class="tab" id="tab-quota" aria-selected="${activeTab === "quota"}" data-tab="quota">Quota (${state.accounts.length})</button>
           <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${hasCriticalStep ? " (!)" : ""}</button>
+          <button type="button" role="tab" class="tab" id="tab-remote" aria-selected="${activeTab === "remote"}" data-tab="remote">${esc(remoteLabel)}</button>
           <button type="button" role="tab" class="tab" id="tab-settings" aria-selected="${activeTab === "settings"}" data-tab="settings">Cài đặt</button>
         </div>
         <span class="tabs-bar__meta">${esc(syncLabel)}</span>
@@ -995,7 +1344,7 @@ function render() {
       </main>
 
       <footer class="foot-line">
-        <span class="foot-line__left">${esc(agyLabel)} · policy-safe</span>
+        <span class="foot-line__left">${esc(agyLabel)} · v${esc(state.appVersion)}${esc(otaBadge)}</span>
         <span class="foot-line__right">${esc(s.tone)} · ${Math.round((s.fontScale || 1) * 100)}%</span>
       </footer>
     </div>
@@ -1082,6 +1431,37 @@ function syncModal() {
       syncModal();
     }
   });
+
+  const resumeEnvSel = document.getElementById("resume-env-select") as HTMLSelectElement | null;
+  resumeEnvSel?.addEventListener("change", () => {
+    resumeSelectedEnv = resumeEnvSel.value;
+  });
+
+  const triggerResume = async (mode: "slash" | "relaunch") => {
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      const msg = await invoke<string>("resume_session_in_orca", {
+        sessionId: resumeSessionId,
+        source: resumeSessionSource,
+        mode,
+        orcaEnv: resumeSelectedEnv || null,
+        terminalHandle: null,
+      });
+      modalOpen = false;
+      showToast(msg, true);
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  };
+
+  document.getElementById("resume-slash-btn")?.addEventListener("click", () => void triggerResume("slash"));
+  document.getElementById("resume-relaunch-btn")?.addEventListener("click", () => void triggerResume("relaunch"));
 
   document.getElementById("orca-quick-switch-btn")?.addEventListener("click", async () => {
     modalBusy = true;
@@ -1328,7 +1708,7 @@ function bindEvents() {
       }
     });
     tabEl.addEventListener("keydown", (e) => {
-      const order: TabId[] = ["quota", "tokens", "settings"];
+      const order: TabId[] = ["quota", "tokens", "remote", "settings"];
       const idx = order.indexOf(activeTab);
       if (e.key === "ArrowRight") {
         activeTab = order[(idx + 1) % order.length];
@@ -1383,6 +1763,10 @@ function bindEvents() {
               render();
             }
             break;
+          case "refresh-remote":
+            state = await invoke<DashboardState>("refresh_remote_host");
+            render();
+            break;
           case "switch-account":
             if (el.dataset.id) {
               switchingAccountId = el.dataset.id;
@@ -1405,6 +1789,72 @@ function bindEvents() {
               modalOpen = true;
               syncModal();
             }
+            break;
+          case "open-resume-modal":
+            if (el.dataset.sid) {
+              modalMode = "resume";
+              resumeSessionId = el.dataset.sid;
+              resumeSessionTitle = el.dataset.title || el.dataset.sid;
+              resumeSessionSource = el.dataset.source || "agy-cli";
+              resumeSelectedEnv = el.dataset.env || "";
+              modalCodeError = "";
+              modalOpen = true;
+              syncModal();
+            }
+            break;
+          case "focus-orca-tab":
+            if (el.dataset.handle) {
+              await invoke("focus_orca_agent_tab", {
+                terminalHandle: el.dataset.handle,
+                orcaEnv: el.dataset.env || null,
+              });
+              showToast("Đã chuyển focus sang tab ORCA", true);
+            }
+            break;
+          case "send-orca-compact":
+            if (el.dataset.handle) {
+              await invoke("send_orca_tab_command", {
+                terminalHandle: el.dataset.handle,
+                commandText: "/compact",
+                orcaEnv: el.dataset.env || null,
+              });
+              showToast("Đã gửi /compact tới tab ORCA", true);
+            }
+            break;
+          case "smart-handoff-tab":
+            if (el.dataset.handle) {
+              state = await invoke<DashboardState>("orca_smart_handoff_tab", {
+                terminalHandle: el.dataset.handle,
+                orcaEnv: el.dataset.env || null,
+              });
+              showToast("Đã handoff sang tài khoản dư nhiều quota nhất", true);
+              render();
+            }
+            break;
+          case "run-orca-search": {
+            const scope = el.dataset.scope as "local" | "remote";
+            const env = el.dataset.env || null;
+            const q = scope === "remote" ? remoteSearchQuery : localSearchQuery;
+            if (!q.trim()) break;
+            searchBusy = true;
+            render();
+            const hits = await invoke<OrcaSearchHit[]>("search_orca_sessions_cmd", {
+              query: q.trim(),
+              orcaEnv: env,
+            });
+            if (scope === "remote") {
+              remoteSearchHits = hits;
+            } else {
+              localSearchHits = hits;
+            }
+            searchBusy = false;
+            render();
+            break;
+          }
+          case "go-settings-remote":
+            activeTab = "settings";
+            render();
+            document.getElementById("settings-remote-section")?.scrollIntoView();
             break;
           case "move-account":
             if (el.dataset.id && el.dataset.dir && state) {
@@ -1459,6 +1909,54 @@ function bindEvents() {
               render();
             }
             break;
+          case "toggle-host-server":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { hostServerEnabled: !state.settings.hostServerEnabled },
+              });
+              render();
+            }
+            break;
+          case "regen-host-token":
+            state = await invoke<DashboardState>("regenerate_host_token");
+            showToast("Đã tạo Pairing Token mới", true);
+            render();
+            break;
+          case "copy-text":
+            if (el.dataset.copy && navigator.clipboard) {
+              await navigator.clipboard.writeText(el.dataset.copy);
+              showToast(`Đã copy ${el.dataset.label || ""}`, true);
+            }
+            break;
+          case "install-mcp":
+            state = await invoke<DashboardState>("install_zsd_mcp_cmd");
+            showToast("Đã cài đặt zSD MCP Server", true);
+            render();
+            break;
+          case "check-ota":
+            state = await invoke<DashboardState>("check_ota_update_cmd");
+            if (state.otaInfo.error) {
+              showToast(state.otaInfo.error);
+            } else if (state.otaInfo.updateAvailable) {
+              showToast(`Có bản mới ${state.otaInfo.latestVersion || ""}`, true);
+            } else {
+              showToast("Bạn đang dùng phiên bản mới nhất", true);
+            }
+            render();
+            break;
+          case "install-ota":
+            if (el.dataset.url && el.dataset.asset) {
+              otaInstalling = true;
+              render();
+              await invoke("install_ota_update_cmd", {
+                downloadUrl: el.dataset.url,
+                assetName: el.dataset.asset,
+              });
+              otaInstalling = false;
+              showToast("Đang mở bộ cài cập nhật OTA…", true);
+              render();
+            }
+            break;
           case "rename-account":
             if (el.dataset.id) {
               modalMode = "rename";
@@ -1485,10 +1983,22 @@ function bindEvents() {
         }
       } catch (err) {
         switchingAccountId = null;
+        searchBusy = false;
+        otaInstalling = false;
         showToast(String(err));
         render();
       }
     });
+  });
+
+  const localSearchEl = document.getElementById("local-search-input") as HTMLInputElement | null;
+  localSearchEl?.addEventListener("input", () => {
+    localSearchQuery = localSearchEl.value;
+  });
+
+  const remoteSearchEl = document.getElementById("remote-search-input") as HTMLInputElement | null;
+  remoteSearchEl?.addEventListener("input", () => {
+    remoteSearchQuery = remoteSearchEl.value;
   });
 
   const intervalSelect = document.getElementById("inactive-interval-select") as HTMLSelectElement | null;
@@ -1516,6 +2026,30 @@ function bindEvents() {
       showToast(String(err));
     }
   });
+
+  document.getElementById("save-remote-btn")?.addEventListener("click", async () => {
+    const rName = (document.getElementById("remote-name-input") as HTMLInputElement | null)?.value || "Mac M4";
+    const rUrl = (document.getElementById("remote-url-input") as HTMLInputElement | null)?.value || "";
+    const rTok = (document.getElementById("remote-token-input") as HTMLInputElement | null)?.value || "";
+    const rEnv = (document.getElementById("remote-orca-env-select") as HTMLSelectElement | null)?.value || "";
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: {
+          remoteHostName: rName,
+          remoteHostUrl: rUrl,
+          remoteHostToken: rTok,
+          remoteOrcaEnv: rEnv,
+        },
+      });
+      if (rUrl.trim()) {
+        state = await invoke<DashboardState>("refresh_remote_host");
+      }
+      showToast("Đã lưu cấu hình Host từ xa", true);
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
 }
 
 async function boot() {
@@ -1523,7 +2057,7 @@ async function boot() {
   render();
 
   await listen<DashboardState>("zsd://state", (event) => {
-    if (isDraggingAccount) {
+    if (isDraggingAccount || isUserEditingInput()) {
       pendingState = event.payload;
       return;
     }
@@ -1536,8 +2070,13 @@ async function boot() {
     if (modalOpen) syncModal();
   });
 
-  // Live countdown ticker without re-rendering DOM
   window.setInterval(() => {
+    if (pendingState && !isDraggingAccount && !isUserEditingInput()) {
+      state = pendingState;
+      pendingState = null;
+      render();
+      return;
+    }
     document.querySelectorAll<HTMLElement>("[data-reset-iso]").forEach((el) => {
       const iso = el.dataset.resetIso || null;
       const span = el.querySelector("span");
@@ -1545,7 +2084,7 @@ async function boot() {
         span.textContent = fmtResetCountdown(iso);
       }
     });
-  }, 30_000);
+  }, 15_000);
 }
 
 void boot();

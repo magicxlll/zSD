@@ -138,6 +138,14 @@ pub struct TelemetrySummary {
     pub recent_sessions: Vec<SessionStat>,
 }
 
+fn default_host_port() -> u16 {
+    39471
+}
+
+fn default_remote_host_name() -> String {
+    "Mac M4".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -153,6 +161,24 @@ pub struct AppSettings {
     pub session_step_limit: u64,
     #[serde(default = "default_true")]
     pub sync_orca_on_switch: bool,
+    #[serde(default)]
+    pub window_width: Option<f64>,
+    #[serde(default)]
+    pub window_height: Option<f64>,
+    #[serde(default)]
+    pub host_server_enabled: bool,
+    #[serde(default = "default_host_port")]
+    pub host_server_port: u16,
+    #[serde(default)]
+    pub host_server_token: String,
+    #[serde(default = "default_remote_host_name")]
+    pub remote_host_name: String,
+    #[serde(default)]
+    pub remote_host_url: String,
+    #[serde(default)]
+    pub remote_host_token: String,
+    #[serde(default)]
+    pub remote_orca_env: String,
 }
 
 impl Default for AppSettings {
@@ -167,6 +193,15 @@ impl Default for AppSettings {
             font_scale: 1.0,
             session_step_limit: 800,
             sync_orca_on_switch: true,
+            window_width: None,
+            window_height: None,
+            host_server_enabled: false,
+            host_server_port: 39471,
+            host_server_token: String::new(),
+            remote_host_name: "Mac M4".to_string(),
+            remote_host_url: String::new(),
+            remote_host_token: String::new(),
+            remote_orca_env: String::new(),
         }
     }
 }
@@ -203,6 +238,74 @@ pub struct OrcaAccountStatus {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaEnvInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaLiveAgent {
+    pub orca_session_id: Option<String>,
+    pub terminal_handle: Option<String>,
+    pub kind: String,
+    pub agent: String,
+    pub state: String,
+    pub workspace: String,
+    pub repo: String,
+    pub title: Option<String>,
+    pub last_message: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrcaSearchHit {
+    pub session_id: String,
+    pub agent: String,
+    pub title: String,
+    pub snippet: String,
+    pub updated_at: String,
+    pub workspace: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHostSnapshot {
+    pub configured: bool,
+    pub connected: bool,
+    pub host_name: Option<String>,
+    pub host_os: Option<String>,
+    pub fetched_at_ms: i64,
+    pub error: Option<String>,
+    pub telemetry: Option<TelemetrySummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct McpIntegrationStatus {
+    pub agy_installed: bool,
+    pub claude_installed: bool,
+    pub executable_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OtaUpdateInfo {
+    pub checked_at_ms: i64,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: Option<u64>,
+    pub download_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardState {
@@ -214,6 +317,13 @@ pub struct DashboardState {
     pub agy_version: Option<String>,
     pub orca_detected: bool,
     pub orca_status: OrcaAccountStatus,
+    pub orca_environments: Vec<OrcaEnvInfo>,
+    pub orca_live_agents: Vec<OrcaLiveAgent>,
+    pub local_ips: Vec<String>,
+    pub remote_host: RemoteHostSnapshot,
+    pub mcp_status: McpIntegrationStatus,
+    pub ota_info: OtaUpdateInfo,
+    pub app_version: String,
     pub refreshing: bool,
     pub last_sync_ms: i64,
 }

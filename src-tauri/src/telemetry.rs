@@ -248,6 +248,8 @@ impl TelemetryScanner {
             }
 
             if brain_dir.is_dir() {
+                let db_id_set: std::collections::HashSet<String> =
+                    db_rows.iter().take(20).map(|r| r.0.clone()).collect();
                 if let Ok(entries) = fs::read_dir(&brain_dir) {
                     for entry in entries.flatten() {
                         let conv_id = entry.file_name().to_string_lossy().to_string();
@@ -264,7 +266,8 @@ impl TelemetryScanner {
                         };
                         let mtime_secs = meta_mtime_secs(&meta);
                         let size_bytes = meta.len();
-                        if mtime_secs < week_cutoff_epoch {
+                        let in_recent_db = db_id_set.contains(&conv_id);
+                        if mtime_secs < week_cutoff_epoch && !in_recent_db {
                             continue;
                         }
 
