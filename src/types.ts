@@ -1,4 +1,4 @@
-export type ToneId = "technical" | "austere" | "utilitarian" | "luxury";
+export type ToneId = "technical" | "austere" | "utilitarian" | "luxury" | "eink";
 
 export type AccountColorId =
   | "cobalt"
@@ -103,6 +103,7 @@ export interface AppSettings {
   tone: ToneId;
   pinned: boolean;
   compactMode: boolean;
+  gridView: boolean;
   autoRefreshOnTurn: boolean;
   inactiveSyncMinutes: number;
   orcaStatuslineEnabled: boolean;
@@ -190,6 +191,7 @@ export interface OrcaAccountStatus {
 export interface OrcaTabAuthSession {
   terminalHandle: string;
   terminalTitle: string;
+  orcaEnv: string | null;
   email: string;
   authUrl: string | null;
   message: string;

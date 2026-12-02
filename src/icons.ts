@@ -7,6 +7,7 @@ import copy from "@tabler/icons/outline/copy.svg?raw";
 import download from "@tabler/icons/outline/download.svg?raw";
 import focus2 from "@tabler/icons/outline/focus-2.svg?raw";
 import gripVertical from "@tabler/icons/outline/grip-vertical.svg?raw";
+import layoutGrid from "@tabler/icons/outline/layout-grid.svg?raw";
 import layoutList from "@tabler/icons/outline/layout-list.svg?raw";
 import login from "@tabler/icons/outline/login.svg?raw";
 import maximize from "@tabler/icons/outline/maximize.svg?raw";
@@ -34,6 +35,7 @@ const RAW_ICONS = {
   download,
   focus2,
   gripVertical,
+  layoutGrid,
   layoutList,
   login,
   maximize,

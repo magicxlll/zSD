@@ -149,9 +149,11 @@ fn default_remote_host_name() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    pub tone: String, // "technical" | "austere" | "utilitarian" | "luxury"
+    pub tone: String, // "technical" | "austere" | "utilitarian" | "luxury" | "eink"
     pub pinned: bool,
     pub compact_mode: bool,
+    #[serde(default)]
+    pub grid_view: bool,
     pub auto_refresh_on_turn: bool,
     pub inactive_sync_minutes: u64,
     pub orca_statusline_enabled: bool,
@@ -187,6 +189,7 @@ impl Default for AppSettings {
             tone: "technical".to_string(),
             pinned: false,
             compact_mode: false,
+            grid_view: false,
             auto_refresh_on_turn: true,
             inactive_sync_minutes: 0,
             orca_statusline_enabled: false,

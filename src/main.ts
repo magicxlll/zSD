@@ -31,6 +31,7 @@ const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
   { id: "austere", name: "Austere", desc: "Graphite carbon · Static 0ms" },
   { id: "utilitarian", name: "Utilitarian", desc: "Mineral pine · High density" },
   { id: "luxury", name: "Luxury", desc: "Charcoal foundry · Brushed brass" },
+  { id: "eink", name: "E-Ink Color", desc: "Light mode · Giấy mờ & màu E-Ink" },
 ];
 
 const ACCOUNT_COLORS: { id: AccountColorId; label: string }[] = [
@@ -484,7 +485,8 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
       `;
     })
     .join("");
-  return `<div class="compact-grid" data-reorder-container="compact">${renderOrcaBanner()}${rows}</div>`;
+  const gridCls = state?.settings.gridView ? "compact-grid--grid" : "";
+  return `<div class="compact-grid ${gridCls}" data-reorder-container="compact">${renderOrcaBanner()}${rows}</div>`;
 }
 
 function renderEmptyAccounts(): string {
@@ -521,8 +523,9 @@ function renderQuotaPanel(): string {
   }
   const ordered = sortActiveFirst(state.accounts);
   const cards = ordered.map(renderQuotaCard).join("");
+  const layoutCls = state.settings.gridView ? "quota-grid" : "panel-stack";
   return `
-    <div class="panel-stack" data-reorder-container="quota">
+    <div class="${layoutCls}" data-reorder-container="quota">
       ${renderOrcaBanner()}
       ${cards}
       <div class="row-between">
@@ -1263,6 +1266,7 @@ function renderModalContent(): string {
               <span class="field__label">Đăng nhập tài khoản bằng Google Auth chính thức của <code>agy</code></span>
               <span class="field__helper">Nhấn nút bên dưới để mở trình duyệt 1 lần; sau khi chọn tài khoản Google, copy đoạn mã ("code into your application") rồi dán vào zSD.</span>
             </div>
+            ${modalCodeError ? `<span class="field__helper field__helper--error">${esc(modalCodeError)}</span>` : ""}
             <button type="button" class="btn btn--primary" id="modal-start-signin-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
               ${modalBusy ? "Đang khởi tạo…" : reauthTargetEmail ? "Mở trình duyệt xác thực lại" : "Đăng nhập Google qua agy"}
             </button>
@@ -1328,8 +1332,6 @@ function render() {
       ? ""
       : "brand__dot--offline";
 
-  const stepLimit = s.sessionStepLimit || 800;
-  const hasCriticalStep = state.telemetry.recentSessions.some((sess) => sess.stepCount >= stepLimit);
   const remoteLabel = s.remoteHostName || "Host";
 
   const mainHtml =
@@ -1359,6 +1361,9 @@ function render() {
           <button type="button" class="icon-btn ${s.pinned ? "icon-btn--active" : ""}" data-action="toggle-pin" aria-pressed="${s.pinned}" aria-label="Ghim luôn nổi trên desktop" title="Ghim trên desktop">
             ${icon(s.pinned ? "pinned" : "pin")}
           </button>
+          <button type="button" class="icon-btn ${s.gridView ? "icon-btn--active" : ""}" data-action="toggle-grid" aria-pressed="${s.gridView}" aria-label="Hiển thị dạng lưới theo kích thước cửa sổ" title="${s.gridView ? "Dạng danh sách (1 cột)" : "Dạng lưới tự động cột"}">
+            ${icon("layoutGrid")}
+          </button>
           <button type="button" class="icon-btn ${s.compactMode ? "icon-btn--active" : ""}" data-action="toggle-compact" aria-pressed="${s.compactMode}" aria-label="Chuyển chế độ gọn / đầy đủ" title="${s.compactMode ? "Chế độ đầy đủ" : "Chế độ gọn"}">
             ${icon(s.compactMode ? "maximize" : "layoutList")}
           </button>
@@ -1370,7 +1375,7 @@ function render() {
       <div class="tabs-bar">
         <div class="tablist" role="tablist" aria-label="Chế độ xem zSD">
           <button type="button" role="tab" class="tab" id="tab-quota" aria-selected="${activeTab === "quota"}" data-tab="quota">Quota (${state.accounts.length})</button>
-          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${hasCriticalStep ? " (!)" : ""}</button>
+          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens</button>
           <button type="button" role="tab" class="tab" id="tab-remote" aria-selected="${activeTab === "remote"}" data-tab="remote">${esc(remoteLabel)}</button>
           <button type="button" role="tab" class="tab" id="tab-settings" aria-selected="${activeTab === "settings"}" data-tab="settings">Cài đặt</button>
         </div>
@@ -1570,6 +1575,12 @@ function syncModal() {
     orcaCodeValue = orcaCodeInput.value;
     if (modalCodeError) modalCodeError = "";
   });
+  orcaCodeInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !modalBusy) {
+      e.preventDefault();
+      document.getElementById("orca-submit-code-btn")?.click();
+    }
+  });
 
   document.getElementById("orca-submit-code-btn")?.addEventListener("click", async () => {
     if (!orcaCodeValue.trim()) {
@@ -1584,6 +1595,7 @@ function syncModal() {
     try {
       state = await invoke<DashboardState>("orca_tab_submit_code", {
         terminalHandle: orcaTabSession.terminalHandle,
+        orcaEnv: orcaTabSession.orcaEnv ?? null,
         codeOrUrl: orcaCodeValue,
       });
       modalOpen = false;
@@ -1639,6 +1651,12 @@ function syncModal() {
   codeInput?.addEventListener("input", () => {
     modalCodeValue = codeInput.value;
     if (modalCodeError) modalCodeError = "";
+  });
+  codeInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !modalBusy) {
+      e.preventDefault();
+      document.getElementById("modal-submit-code-btn")?.click();
+    }
   });
 
   document.getElementById("modal-reopen-url-btn")?.addEventListener("click", async () => {
@@ -1824,6 +1842,14 @@ function bindEvents() {
             state = await invoke<DashboardState>("toggle_pin");
             render();
             break;
+          case "toggle-grid":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { gridView: !state.settings.gridView },
+              });
+              render();
+            }
+            break;
           case "toggle-compact":
             if (state) {
               state = await invoke<DashboardState>("update_settings", {
@@ -1969,7 +1995,11 @@ function bindEvents() {
           case "open-add-dialog":
             reauthTargetEmail = "";
             modalMode = "add";
+            modalCodeValue = "";
             modalCodeError = "";
+            if (!signInState.active) {
+              signInState = { active: false, phase: "idle", authUrl: null, message: null };
+            }
             modalOpen = true;
             syncModal();
             break;

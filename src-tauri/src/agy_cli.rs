@@ -275,11 +275,19 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // rundll32 passes URL directly without cmd.exe interpreting `&` query separators
-        let mut cmd = Command::new("rundll32");
-        cmd.args(["url.dll,FileProtocolHandler", url]);
+        // PowerShell Start-Process uses ShellExecuteEx cleanly without cmd.exe `&` parsing or rundll32 length limits
+        let ps_script = format!("Start-Process -FilePath '{}'", url.replace('\'', "''"));
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script]);
         configure_hidden_command(&mut cmd);
-        cmd.spawn()
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        let mut fallback = Command::new("rundll32");
+        fallback.args(["url.dll,FileProtocolHandler", url]);
+        configure_hidden_command(&mut fallback);
+        fallback
+            .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
         return Ok(());
     }

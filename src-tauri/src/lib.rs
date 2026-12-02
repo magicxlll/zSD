@@ -40,9 +40,10 @@ use crate::models::{
 };
 use crate::orca::{
     fetch_orca_account_status, fetch_orca_environments, fetch_orca_live_agents,
-    find_active_antigravity_terminal_in_env, find_google_auth_url_in_text, focus_orca_tab_in_env,
-    read_orca_terminal_text, search_orca_sessions, select_orca_antigravity_account,
-    send_to_orca_terminal, send_to_orca_terminal_in_env, OrcaTabAuthSession,
+    find_active_antigravity_terminal_in_env, find_active_antigravity_terminal_smart,
+    find_google_auth_url_in_text, focus_orca_tab_in_env, read_orca_terminal_text_in_env,
+    search_orca_sessions, select_orca_antigravity_account, send_to_orca_terminal_in_env,
+    OrcaTabAuthSession,
 };
 use crate::ota::{check_latest_ota, download_and_launch_ota};
 use crate::statusline::{is_orca_statusline_active, set_orca_statusline, write_statusline_cache};
@@ -52,6 +53,7 @@ struct ActiveSignInProcess {
     child: Child,
     previous_credential: Option<String>,
     previous_selected_id: Option<String>,
+    recent_output: Arc<Mutex<Vec<String>>>,
 }
 
 struct SharedInner {
@@ -87,6 +89,7 @@ pub struct AppSettingsPatch {
     pub tone: Option<String>,
     pub pinned: Option<bool>,
     pub compact_mode: Option<bool>,
+    pub grid_view: Option<bool>,
     pub auto_refresh_on_turn: Option<bool>,
     pub inactive_sync_minutes: Option<u64>,
     pub orca_statusline_enabled: Option<bool>,
@@ -280,8 +283,8 @@ fn apply_window_mode(app: &AppHandle, settings: &AppSettings, force_resize: bool
             let (w, h) = if settings.compact_mode {
                 (360.0, 300.0)
             } else {
-                let saved_w = settings.window_width.unwrap_or(436.0).clamp(320.0, 960.0);
-                let saved_h = settings.window_height.unwrap_or(580.0).clamp(360.0, 900.0);
+                let saved_w = settings.window_width.unwrap_or(436.0).clamp(320.0, 1400.0);
+                let saved_h = settings.window_height.unwrap_or(580.0).clamp(360.0, 1000.0);
                 (saved_w, saved_h)
             };
             let _ = win.set_size(LogicalSize::new(w, h));
@@ -611,7 +614,7 @@ async fn orca_quick_switch_tab(
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<DashboardState, String> {
-    let (email, creds, known) = {
+    let (email, creds, known, preferred_env) = {
         let _probe = state
             .probe_lock
             .lock()
@@ -634,22 +637,20 @@ async fn orca_quick_switch_tab(
             .known_antigravity_emails
             .iter()
             .any(|e| e.eq_ignore_ascii_case(&email));
-        (email, creds, known)
+        (email, creds, known, guard.settings.remote_orca_env.clone())
     };
 
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = write_native_agy_credential(&creds);
-        if known && !email.is_empty() {
+        let (env_sel, term) = find_active_antigravity_terminal_smart(Some(preferred_env.as_str()))?;
+        if known && !email.is_empty() && env_sel.is_none() {
             let _ = select_orca_antigravity_account(&email);
         }
-        let term = find_active_antigravity_terminal_in_env(None)?;
-        let _ = send_to_orca_terminal(&term.handle, "\x03", false);
-        std::thread::sleep(Duration::from_millis(120));
-        let _ = send_to_orca_terminal(&term.handle, "\x04", false);
-        std::thread::sleep(Duration::from_millis(650));
-        send_to_orca_terminal(&term.handle, "agy --continue", true)?;
+        let _ = send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "/exit", true);
+        std::thread::sleep(Duration::from_millis(550));
+        send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "agy --continue", true)?;
         run_refresh_sync(&app_clone, &state_clone, &account_id)
     })
     .await
@@ -661,7 +662,7 @@ async fn orca_tab_logout_auth(
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<OrcaTabAuthSession, String> {
-    let (email, known) = {
+    let (email, known, preferred_env) = {
         let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
         let email = guard
             .vault
@@ -675,20 +676,20 @@ async fn orca_tab_logout_auth(
             .known_antigravity_emails
             .iter()
             .any(|e| e.eq_ignore_ascii_case(&email));
-        (email, known)
+        (email, known, guard.settings.remote_orca_env.clone())
     };
 
     tauri::async_runtime::spawn_blocking(move || {
-        if known && !email.is_empty() {
+        let (env_sel, term) = find_active_antigravity_terminal_smart(Some(preferred_env.as_str()))?;
+        if known && !email.is_empty() && env_sel.is_none() {
             let _ = select_orca_antigravity_account(&email);
         }
-        let term = find_active_antigravity_terminal_in_env(None)?;
-        send_to_orca_terminal(&term.handle, "/logout", true)?;
+        send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "/logout", true)?;
 
         let mut found_url: Option<String> = None;
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(450));
-            if let Ok(txt) = read_orca_terminal_text(&term.handle) {
+            if let Ok(txt) = read_orca_terminal_text_in_env(env_sel.as_deref(), &term.handle) {
                 if let Some(url) = find_google_auth_url_in_text(&txt) {
                     let _ = open_url_in_browser(&url);
                     found_url = Some(url);
@@ -712,6 +713,7 @@ async fn orca_tab_logout_auth(
         Ok(OrcaTabAuthSession {
             terminal_handle: term.handle,
             terminal_title: term.title,
+            orca_env: env_sel,
             email,
             auth_url: found_url,
             message,
@@ -726,6 +728,7 @@ async fn orca_tab_submit_code(
     app: AppHandle,
     state: State<'_, AppState>,
     terminal_handle: String,
+    orca_env: Option<String>,
     code_or_url: String,
 ) -> Result<DashboardState, String> {
     let trimmed = code_or_url.trim().to_string();
@@ -735,7 +738,7 @@ async fn orca_tab_submit_code(
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        send_to_orca_terminal(&terminal_handle, &trimmed, true)?;
+        send_to_orca_terminal_in_env(orca_env.as_deref(), &terminal_handle, &trimmed, true)?;
         std::thread::sleep(Duration::from_millis(1600));
         let account_id = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
@@ -809,9 +812,14 @@ async fn remove_account(
 ) -> Result<DashboardState, String> {
     let out = {
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let was_selected = guard.vault.selected_account_id.as_deref() == Some(account_id.as_str());
         guard.vault.accounts.retain(|a| a.id != account_id);
-        if guard.vault.selected_account_id.as_deref() == Some(account_id.as_str()) {
-            guard.vault.selected_account_id = guard.vault.accounts.first().map(|a| a.id.clone());
+        if was_selected {
+            let next_active = guard.vault.accounts.first().cloned();
+            guard.vault.selected_account_id = next_active.as_ref().map(|a| a.id.clone());
+            if let Some(next_acc) = next_active {
+                let _ = write_native_agy_credential(&next_acc.credentials_json);
+            }
         }
         save_vault(&guard.vault)?;
         build_dashboard_state(&guard)
@@ -848,7 +856,7 @@ async fn update_settings(
         if let Some(tone) = patch.tone {
             if matches!(
                 tone.as_str(),
-                "technical" | "austere" | "utilitarian" | "luxury"
+                "technical" | "austere" | "utilitarian" | "luxury" | "eink"
             ) {
                 guard.settings.tone = tone;
             }
@@ -858,6 +866,9 @@ async fn update_settings(
         }
         if let Some(compact) = patch.compact_mode {
             guard.settings.compact_mode = compact;
+        }
+        if let Some(grid) = patch.grid_view {
+            guard.settings.grid_view = grid;
         }
         if let Some(auto_turn) = patch.auto_refresh_on_turn {
             guard.settings.auto_refresh_on_turn = auto_turn;
@@ -1289,13 +1300,19 @@ async fn start_google_sign_in(
         let bin = find_agy_binary()
             .ok_or_else(|| "Không tìm thấy lệnh `agy` trên máy.".to_string())?;
 
-        // Read existing native credential outside Mutex, terminate any stale proc asynchronously
-        let prev_native = read_native_agy_credential().ok().flatten().map(|c| c.contents);
+        // Refresh existing matching account snapshot ONLY; never re-add a previously deleted native token
+        let prev_native = read_native_agy_credential().ok().flatten();
         let stale_proc = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
-            if prev_native.is_some() {
-                let _ = capture_current_login_into_vault(&mut guard.vault, None);
-                let _ = save_vault(&guard.vault);
+            if let Some(native) = prev_native.as_ref() {
+                if let Some(existing) = guard.vault.accounts.iter_mut().find(|a| {
+                    a.fingerprint == native.fingerprint
+                        || (!a.email.is_empty() && native.email.as_deref() == Some(a.email.as_str()))
+                }) {
+                    existing.credentials_json = native.contents.clone();
+                    existing.fingerprint = native.fingerprint.clone();
+                    let _ = save_vault(&guard.vault);
+                }
             }
             guard.sign_in_proc.take()
         };
@@ -1329,6 +1346,7 @@ async fn start_google_sign_in(
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let recent_output = Arc::new(Mutex::new(Vec::<String>::new()));
 
         let flow_state = SignInFlowState {
             active: true,
@@ -1342,8 +1360,9 @@ async fn start_google_sign_in(
             guard.sign_in_state = flow_state.clone();
             guard.sign_in_proc = Some(ActiveSignInProcess {
                 child,
-                previous_credential: prev_native,
+                previous_credential: prev_native.map(|n| n.contents),
                 previous_selected_id: prev_selected,
+                recent_output: recent_output.clone(),
             });
         }
 
@@ -1359,8 +1378,18 @@ async fn start_google_sign_in(
                 let state_r = state_clone.clone();
                 let got_url_r = got_url.clone();
                 let last_err_r = last_err_line.clone();
+                let out_buf_r = recent_output.clone();
                 std::thread::spawn(move || {
                     for line in reader.lines().map_while(Result::ok) {
+                        let trimmed_raw = line.trim().to_string();
+                        if !trimmed_raw.is_empty() {
+                            if let Ok(mut buf) = out_buf_r.lock() {
+                                buf.push(trimmed_raw.clone());
+                                if buf.len() > 25 {
+                                    buf.remove(0);
+                                }
+                            }
+                        }
                         if let Some(url) = extract_google_auth_url(&line) {
                             got_url_r.store(true, std::sync::atomic::Ordering::SeqCst);
                             let _ = open_url_in_browser(&url);
@@ -1373,12 +1402,9 @@ async fn start_google_sign_in(
                                 );
                             }
                             emit_sign_in_state(&app_r, &state_r);
-                        } else {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                if let Ok(mut le) = last_err_r.lock() {
-                                    *le = Some(trimmed.to_string());
-                                }
+                        } else if !trimmed_raw.is_empty() {
+                            if let Ok(mut le) = last_err_r.lock() {
+                                *le = Some(trimmed_raw);
                             }
                         }
                     }
@@ -1419,8 +1445,16 @@ async fn submit_google_sign_in_code(
     state: State<'_, AppState>,
     code_or_url: String,
 ) -> Result<DashboardState, String> {
-    let trimmed = code_or_url.trim().to_string();
-    if trimmed.is_empty() {
+    let cleaned = code_or_url
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    if cleaned.is_empty() {
         return Err("Vui lòng dán mã xác thực hoặc URL callback từ Google.".to_string());
     }
 
@@ -1432,11 +1466,11 @@ async fn submit_google_sign_in_code(
             guard.sign_in_proc.take()
         };
         let Some(mut proc_wrap) = child_opt.take() else {
-            return Err("Không có phiên đăng nhập nào đang chờ.".to_string());
+            return Err("Phiên OAuth đã kết thúc — vui lòng bấm Mở lại trình duyệt / Đăng nhập lại để lấy mã mới.".to_string());
         };
 
         if let Some(mut stdin) = proc_wrap.child.stdin.take() {
-            let _ = writeln!(stdin, "{trimmed}");
+            let _ = writeln!(stdin, "{cleaned}");
             let _ = stdin.flush();
         }
 
@@ -1446,23 +1480,48 @@ async fn submit_google_sign_in_code(
             .map_err(|e| format!("Lỗi chờ `agy acp --login`: {e}"))?;
 
         if !status.success() {
+            // Brief wait for reader thread to flush last stderr/stdout line
+            std::thread::sleep(Duration::from_millis(80));
+            let diag = proc_wrap
+                .recent_output
+                .lock()
+                .ok()
+                .and_then(|lines| {
+                    lines
+                        .iter()
+                        .rev()
+                        .find(|l| {
+                            let lc = l.to_lowercase();
+                            lc.contains("error")
+                                || lc.contains("failed")
+                                || lc.contains("couldn't")
+                                || lc.contains("invalid")
+                                || lc.contains("cancelled")
+                        })
+                        .or_else(|| lines.last())
+                        .cloned()
+                });
             if let Some(prev) = proc_wrap.previous_credential {
                 let _ = write_native_agy_credential(&prev);
             }
+            let detail_msg = match diag {
+                Some(d) => format!("Đăng nhập thất bại: {d} (mã Google chỉ dùng 1 lần — hãy bấm Đăng nhập lại để lấy mã mới)."),
+                None => "Đăng nhập thất bại hoặc mã không hợp lệ (mã Google chỉ dùng 1 lần — hãy lấy mã mới).".to_string(),
+            };
             if let Ok(mut guard) = state_clone.inner.lock() {
                 guard.vault.selected_account_id = proc_wrap.previous_selected_id;
                 guard.sign_in_state = SignInFlowState {
                     active: false,
                     phase: "failed".to_string(),
                     auth_url: None,
-                    message: Some("Đăng nhập thất bại hoặc mã không hợp lệ.".to_string()),
+                    message: Some(detail_msg.clone()),
                 };
             }
             emit_sign_in_state(&app_clone, &state_clone);
-            return Err("Đăng nhập Google với `agy` thất bại.".to_string());
+            return Err(detail_msg);
         }
 
-        let (new_id, email, sync_orca, known) = {
+        let (new_id, email, sync_orca, known, saved_state) = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
             let acc = capture_current_login_into_vault(&mut guard.vault, None)?;
             if let Some(stored) = guard.vault.accounts.iter_mut().find(|a| a.id == acc.id) {
@@ -1481,13 +1540,15 @@ async fn submit_google_sign_in_code(
                 .known_antigravity_emails
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(&acc.email));
-            (acc.id, acc.email, guard.settings.sync_orca_on_switch, known)
+            let st = build_dashboard_state(&guard);
+            (acc.id, acc.email, guard.settings.sync_orca_on_switch, known, st)
         };
         if sync_orca && known && !email.is_empty() {
             let _ = select_orca_antigravity_account(&email);
         }
         emit_sign_in_state(&app_clone, &state_clone);
-        run_refresh_sync(&app_clone, &state_clone, &new_id)
+        let _ = app_clone.emit("zsd://state", saved_state.clone());
+        Ok(run_refresh_sync(&app_clone, &state_clone, &new_id).unwrap_or(saved_state))
     })
     .await
     .map_err(|e| format!("Sign-in task failed: {e}"))?

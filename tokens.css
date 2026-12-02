@@ -1,5 +1,5 @@
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
-/* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury) */
+/* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury, eink) */
 
 :root {
   color-scheme: dark;
@@ -150,4 +150,50 @@
   --color-accent-ink: oklch(14% 0.008 68);
   --color-focus: oklch(79% 0.085 68);
   --card-radius: var(--radius-lg);
+}
+
+/* Tone 5: E-Ink Color — warm cellulose matte rag paper (non-glaring L ~88%) + Kaleido 3 mineral pigments */
+[data-tone="eink"] {
+  color-scheme: light;
+  --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --color-paper: oklch(88.2% 0.014 82);
+  --color-paper-2: oklch(91.0% 0.012 82);
+  --color-paper-3: oklch(83.6% 0.016 80);
+  --color-rule: oklch(76.0% 0.014 78);
+  --color-rule-2: oklch(62.5% 0.016 76);
+  --color-ink: oklch(21.0% 0.012 72);
+  --color-ink-2: oklch(31.5% 0.012 72);
+  --color-muted: oklch(45.5% 0.011 75);
+  --color-accent: oklch(44.5% 0.115 245);
+  --color-accent-soft: oklch(44.5% 0.115 245 / 0.11);
+  --color-accent-ink: oklch(93.5% 0.008 82);
+  --color-focus: oklch(38.5% 0.128 245);
+  --color-scrim: oklch(24.0% 0.012 78 / 0.42);
+
+  /* E-Ink Color semantic inks (mineral pigment print contrast >= 4.5:1 on warm paper) */
+  --color-ok: oklch(46.0% 0.105 155);
+  --color-warn: oklch(50.0% 0.120 64);
+  --color-danger: oklch(47.5% 0.145 26);
+
+  /* E-Ink Kaleido muted pigment per-account swatches */
+  --acc-cobalt: oklch(46.5% 0.115 245);
+  --acc-emerald: oklch(47.0% 0.105 155);
+  --acc-amber: oklch(51.5% 0.120 72);
+  --acc-violet: oklch(46.5% 0.105 300);
+  --acc-coral: oklch(49.5% 0.125 30);
+  --acc-cyan: oklch(46.5% 0.095 198);
+  --acc-magenta: oklch(47.5% 0.115 345);
+  --acc-lime: oklch(48.5% 0.105 128);
+
+  /* E-Ink tonal differentiation per quota type */
+  --quota-gem-5h: oklch(47.5% 0.105 205);
+  --quota-gem-7d: oklch(45.5% 0.115 248);
+  --quota-cld-5h: oklch(50.5% 0.125 55);
+  --quota-cld-7d: oklch(46.5% 0.110 302);
+  --quota-other-1: oklch(47.0% 0.105 158);
+  --quota-other-2: oklch(47.5% 0.115 345);
+
+  --dur-micro: 90ms;
+  --dur-short: 150ms;
+  --card-radius: var(--radius-sm);
 }

@@ -14,6 +14,10 @@ html {
   color-scheme: dark;
 }
 
+html[data-tone="eink"] {
+  color-scheme: light;
+}
+
 html,
 body {
   margin: 0;
@@ -359,6 +363,18 @@ p {
   gap: var(--density-gap);
 }
 
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: var(--density-gap);
+  align-items: start;
+}
+
+.quota-grid > .orca-banner,
+.quota-grid > .row-between {
+  grid-column: 1 / -1;
+}
+
 /* Account Card (single containment layer — crisp 1px hairline border, matte color swatch, zero side-stripe) */
 .account-card {
   position: relative;
@@ -378,6 +394,11 @@ p {
 .account-card--active {
   border-color: var(--color-rule-2);
   background-color: var(--color-paper-3);
+}
+
+[data-tone="eink"] .account-card--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-paper-2);
 }
 
 .is-dragging {
@@ -507,6 +528,13 @@ p {
   border-color: var(--color-rule-2);
   color: var(--color-ink);
   background-color: var(--color-paper-2);
+}
+
+[data-tone="eink"] .pill--active {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  background-color: var(--color-accent-soft);
+  font-weight: 600;
 }
 
 .pill--warn {
@@ -678,6 +706,11 @@ p {
   --bar-fill: var(--quota-color, var(--color-accent));
 }
 
+[data-tone="eink"] .quota-bar {
+  background-color: var(--color-paper-3);
+  border: 1px solid var(--color-rule);
+}
+
 .quota-row__sub {
   grid-area: sub;
   display: flex;
@@ -720,6 +753,17 @@ p {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+}
+
+.compact-grid--grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 0.45rem;
+  align-items: stretch;
+}
+
+.compact-grid--grid > .orca-banner {
+  grid-column: 1 / -1;
 }
 
 .compact-row {
@@ -1473,6 +1517,15 @@ dialog.modal::backdrop {
   .tone-grid {
     grid-template-columns: 1fr;
   }
+}
+
+[data-tone="eink"] .compact-row--active {
+  border-color: var(--color-accent);
+  background-color: var(--color-paper-2);
+}
+
+[data-tone="eink"] .toast {
+  background-color: var(--color-paper-2);
 }
 
 @media (prefers-reduced-motion: reduce) {
