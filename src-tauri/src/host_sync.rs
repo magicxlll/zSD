@@ -64,37 +64,181 @@ pub fn generate_pairing_token() -> String {
     hex::encode(bytes)
 }
 
+fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 100 && (64..=127).contains(&oct[1])
+}
+
+fn is_rfc1918_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    oct[0] == 10
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+}
+
+pub fn sort_ipv4_hints(ips: Vec<String>) -> Vec<String> {
+    let mut parsed: Vec<(u8, std::net::Ipv4Addr, String)> = Vec::new();
+    for raw in ips {
+        let trimmed = raw.trim();
+        let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
+            continue;
+        }
+        if parsed.iter().any(|(_, existing, _)| *existing == ip) {
+            continue;
+        }
+        let rank = if is_tailscale_ipv4(ip) {
+            0
+        } else if is_rfc1918_ipv4(ip) {
+            1
+        } else {
+            2
+        };
+        parsed.push((rank, ip, ip.to_string()));
+    }
+    parsed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    parsed.into_iter().map(|(_, _, s)| s).collect()
+}
+
+#[allow(dead_code)]
+pub fn extract_ipv4s_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let trimmed = token.trim_matches('.');
+        if trimmed.chars().filter(|&c| c == '.').count() != 3 {
+            continue;
+        }
+        if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                let s = ip.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_tailscale_binaries() -> Vec<std::path::PathBuf> {
+    let mut bins = Vec::new();
+    let name = if cfg!(target_os = "windows") {
+        "tailscale.exe"
+    } else {
+        "tailscale"
+    };
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let p = dir.join(name);
+            if p.is_file() && !bins.contains(&p) {
+                bins.push(p);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() && !bins.contains(&pb) {
+                bins.push(pb);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for p in [
+            r"C:\Program Files\Tailscale\tailscale.exe",
+            r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+        ] {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() && !bins.contains(&pb) {
+                bins.push(pb);
+            }
+        }
+    }
+    bins
+}
+
 pub fn detect_local_ipv4_hints() -> Vec<String> {
     let mut ips: Vec<String> = Vec::new();
 
-    // Check Tailscale CLI IPv4 first if installed (e.g. 100.x.y.z)
-    let mut cmd = std::process::Command::new("tailscale");
-    cmd.args(["ip", "-4"]);
-    configure_hidden_command(&mut cmd);
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let ip = line.trim().to_string();
-                if !ip.is_empty() && !ips.contains(&ip) {
-                    ips.push(ip);
+    // 1. Tailscale CLI IPv4 across GUI-safe absolute paths (e.g. 100.x.y.z)
+    for bin in find_tailscale_binaries() {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(["ip", "-4"]);
+        configure_hidden_command(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(ip) = line.trim().parse::<std::net::Ipv4Addr>() {
+                        ips.push(ip.to_string());
+                    }
                 }
             }
         }
     }
 
-    // Standard primary route local IPv4 hint (UDP connect emits 0 packets)
+    // 2. OS network interfaces (captures Tailscale utun 100.x + LAN 192.168.x reliably even when GUI PATH omits Homebrew)
+    #[cfg(unix)]
+    {
+        for ifcfg in ["/sbin/ifconfig", "ifconfig"] {
+            let mut cmd = std::process::Command::new(ifcfg);
+            configure_hidden_command(&mut cmd);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        let t = line.trim();
+                        if t.starts_with("inet ") {
+                            if let Some(tok) = t.split_whitespace().nth(1) {
+                                if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>() {
+                                    ips.push(ip.to_string());
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("ipconfig");
+        configure_hidden_command(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    if line.contains("IPv4") || line.contains("Address") {
+                        if let Some((_, rhs)) = line.split_once(':') {
+                            ips.extend(extract_ipv4s_from_text(rhs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback primary route local IPv4 hint
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(addr) = sock.local_addr() {
                 let ip = addr.ip().to_string();
-                if !ip.is_empty() && ip != "0.0.0.0" && !ips.contains(&ip) {
+                if !ip.is_empty() && ip != "0.0.0.0" {
                     ips.push(ip);
                 }
             }
         }
     }
 
-    ips
+    sort_ipv4_hints(ips)
 }
 
 fn host_machine_name() -> String {
@@ -374,20 +518,26 @@ pub fn fetch_remote_host_snapshot(url: &str, token: &str) -> RemoteHostSnapshot 
         },
     };
 
-    let mut stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_millis(2500)) {
+    let mut stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_millis(4000)) {
         Ok(s) => s,
         Err(e) => {
+            let lan_hint = match sock_addr.ip() {
+                std::net::IpAddr::V4(v4) if is_rfc1918_ipv4(v4) => {
+                    " (đây là IP LAN nội bộ — nếu 2 máy khác mạng hãy dùng IP Tailscale 100.x.x.x của máy Host)"
+                }
+                _ => "",
+            };
             return RemoteHostSnapshot {
                 configured: true,
                 connected: false,
                 fetched_at_ms: now_ms(),
-                error: Some(format!("Không kết nối được {addr}: {e}")),
+                error: Some(format!("Không kết nối được {addr}: {e}{lan_hint}")),
                 ..Default::default()
             };
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(3500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(5000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
 
     let req_path = if base_path.is_empty() || base_path == "/" {
         "/v1/telemetry".to_string()
@@ -500,5 +650,19 @@ mod tests {
             s2.telemetry.unwrap().claude_active_model.as_deref(),
             Some("claude-opus-5-5")
         );
+    }
+
+    #[test]
+    fn sorts_tailscale_ips_before_lan_ips() {
+        let sorted = sort_ipv4_hints(vec![
+            "127.0.0.1".to_string(),
+            "192.168.1.2".to_string(),
+            "100.99.204.17".to_string(),
+            "192.168.1.2".to_string(),
+            "169.254.1.5".to_string(),
+        ]);
+        assert_eq!(sorted, vec!["100.99.204.17", "192.168.1.2"]);
+        let extracted = extract_ipv4s_from_text("IPv4 Address. . . : 100.99.204.17 (Preferred)");
+        assert_eq!(extracted, vec!["100.99.204.17"]);
     }
 }

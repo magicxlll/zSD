@@ -2,6 +2,7 @@
 /* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury) */
 
 :root {
+  color-scheme: dark;
   /* Typography — 3-family ceiling (IBM Plex Sans + JetBrains Mono + Instrument Serif outlier) */
   --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
   --font-body: "IBM Plex Sans", ui-sans-serif, sans-serif;

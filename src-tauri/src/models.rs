@@ -143,7 +143,7 @@ fn default_host_port() -> u16 {
 }
 
 fn default_remote_host_name() -> String {
-    "Mac M4".to_string()
+    "Host".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,7 +198,7 @@ impl Default for AppSettings {
             host_server_enabled: false,
             host_server_port: 39471,
             host_server_token: String::new(),
-            remote_host_name: "Mac M4".to_string(),
+            remote_host_name: "Host".to_string(),
             remote_host_url: String::new(),
             remote_host_token: String::new(),
             remote_orca_env: String::new(),

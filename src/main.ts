@@ -17,6 +17,7 @@ import type {
   OrcaSearchHit,
   OrcaTabAuthSession,
   QuotaBucket,
+  QuotaSnapshot,
   SessionStat,
   SignInFlowState,
   TelemetrySummary,
@@ -72,9 +73,28 @@ let orcaTargetEmail = "";
 let orcaTargetLabel = "";
 let orcaTabSession: OrcaTabAuthSession | null = null;
 let orcaCodeValue = "";
+let reauthTargetEmail = "";
 let modalCodeValue = "";
 let modalCodeError = "";
 let modalBusy = false;
+
+function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
+  if (!quota || quota.status !== "error") return false;
+  const msg = (quota.error || "").toLowerCase();
+  return (
+    msg.includes("authentication") ||
+    msg.includes("not signed in") ||
+    msg.includes("invalid_grant") ||
+    msg.includes("revoked") ||
+    msg.includes("oauth") ||
+    msg.includes("hết hạn xác thực")
+  );
+}
+
+function isTailscaleIp(ip: string): boolean {
+  const parts = ip.trim().split(".").map((p) => Number(p));
+  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
 
 let resumeSessionId = "";
 let resumeSessionTitle = "";
@@ -304,7 +324,15 @@ function renderQuotaCard(acc: AccountSummary): string {
   if (!quota) {
     bodyHtml = `<p class="quota-note">Chưa lấy dữ liệu quota. Nhấn Sync để cập nhật.</p>`;
   } else if (quota.status === "error") {
-    bodyHtml = `<p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Không thể đọc /usage")}</p>`;
+    const authErr = isAuthQuotaError(quota);
+    bodyHtml = authErr
+      ? `
+        <div class="quota-err-row">
+          <p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Hết hạn xác thực Google")}</p>
+          <button type="button" class="btn btn--primary" data-action="reauth-account" data-email="${esc(acc.email)}">${icon("login")} Xác thực lại Google (dán mã)</button>
+        </div>
+      `
+      : `<p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Không thể đọc /usage")}</p>`;
   } else if (quota.groups.length === 0) {
     bodyHtml = `<p class="quota-note">Không có nhóm quota nào được trả về.</p>`;
   } else {
@@ -355,7 +383,7 @@ function renderQuotaCard(acc: AccountSummary): string {
   const isSwitching = switchingAccountId === acc.id;
   const switchBtn = acc.isActive
     ? `<span class="pill pill--active">${icon("check")} Active</span>`
-    : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}" ${isSwitching ? 'data-state="loading" disabled' : ""}>${isSwitching ? "Đang đổi…" : "Dùng TK này"}</button>`;
+    : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}" ${isSwitching ? 'data-state="loading" disabled' : ""}>${isSwitching ? "Đang kích hoạt…" : "Active"}</button>`;
 
   const orcaResolved = getOrcaResolvedEmail();
   const isOrcaDirect =
@@ -444,8 +472,8 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
           <span class="compact-row__pools">${chips.length > 0 ? chips.join("") : acc.lastQuota?.status === "error" ? "Lỗi" : "—"}${resetTxt}</span>
           ${
             acc.isActive
-              ? `<span class="pill pill--active">On</span>`
-              : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}">Dùng</button>`
+              ? `<span class="pill pill--active">Active</span>`
+              : `<button type="button" class="btn" data-action="switch-account" data-id="${esc(acc.id)}">Active</button>`
           }
         </div>
       `;
@@ -758,15 +786,15 @@ function renderRemoteHostPanel(): string {
   if (!state) return "";
   const s = state.settings;
   const r = state.remoteHost;
-  const hostTitle = s.remoteHostName || "Mac M4";
+  const hostTitle = s.remoteHostName || "Host";
   const stepLimit = s.sessionStepLimit || 800;
 
   if (!s.remoteHostUrl.trim()) {
     return `
       <section class="empty-state">
-        <h2 class="empty-state__title">Chưa kết nối Host ${esc(hostTitle)} qua Tailscale</h2>
+        <h2 class="empty-state__title">Chưa kết nối Client - Host qua Tailscale</h2>
         <p class="empty-state__desc">
-          Trên máy <strong>${esc(hostTitle)}</strong> (ví dụ <code>100.99.204.17</code>), mở <strong>zSD → Cài đặt → Kết nối Host từ xa</strong> và bật <strong>Host Server</strong>. Sau đó nhập IP + Token vào Cài đặt trên máy này để xem toàn bộ model, token và phiên của ${esc(hostTitle)} theo thời gian thực.
+          Trên máy <strong>Host</strong> (ví dụ Tailscale <code>100.99.204.17</code>), mở <strong>zSD → Cài đặt → Đồng bộ Client - Host</strong> và bật <strong>Chế độ Host</strong>. Sau đó nhập URL Tailscale + Pairing Token vào <strong>Chế độ Client</strong> trên máy này để đọc model, token và phiên của Host.
         </p>
         <button type="button" class="btn btn--primary" data-action="go-settings-remote">${icon("plugConnected")} Cấu hình kết nối ngay</button>
       </section>
@@ -852,10 +880,21 @@ function renderSettingsPanel(): string {
     })
     .join("");
 
+  const hostCandidates = state.localIps.map((ip) => ({
+    ip,
+    url: `http://${ip}:${s.hostServerPort}`,
+    isTailscale: isTailscaleIp(ip),
+  }));
   const hostIpHint =
-    state.localIps.length > 0
-      ? `http://${state.localIps[0]}:${s.hostServerPort}`
+    hostCandidates.length > 0
+      ? hostCandidates[0].url
       : `http://<IP-Tailscale>:${s.hostServerPort}`;
+  const hostCandidateButtons = hostCandidates
+    .map(
+      (c) =>
+        `<button type="button" class="btn ${c.isTailscale ? "btn--primary" : ""}" data-action="copy-text" data-copy="${esc(c.url)}" data-label="${c.isTailscale ? "Tailscale URL" : "LAN URL"}">${icon("copy")} ${c.isTailscale ? "Tailscale" : "LAN"}: ${esc(c.ip)}</button>`
+    )
+    .join("");
 
   const envOptions = [
     `<option value="" ${!s.remoteOrcaEnv ? "selected" : ""}>ORCA Local (máy này)</option>`,
@@ -981,32 +1020,32 @@ function renderSettingsPanel(): string {
       </section>
 
       <section class="section-block" id="settings-remote-section">
-        <h2 class="section-block__title">Kết nối Host từ xa (Tailscale / LAN)</h2>
+        <h2 class="section-block__title">Đồng bộ Client - Host (Tailscale / LAN)</h2>
 
         <div class="form-card">
           <div class="row-between">
             <div class="setting-row__info">
-              <span class="setting-row__label">${icon("server")} Chế độ Host (bật trên máy nhà Mac M4)</span>
-              <span class="setting-row__hint">Chỉ chia sẻ JSON phiên &amp; token (tuyệt đối không lộ credentials)</span>
+              <span class="setting-row__label">${icon("server")} Chế độ Host (máy chia sẻ phiên &amp; telemetry)</span>
+              <span class="setting-row__hint">Chỉ chia sẻ JSON phiên &amp; token cho máy Client (không lộ credentials). Khác mạng hãy dùng IP Tailscale <code>100.x.x.x</code>.</span>
             </div>
             <button type="button" class="btn ${s.hostServerEnabled ? "btn--active" : ""}" data-action="toggle-host-server" aria-pressed="${s.hostServerEnabled}">
               ${s.hostServerEnabled ? "Đang bật" : "Đang tắt"}
             </button>
           </div>
-          <div class="mono-box">URL: ${esc(hostIpHint)} · Token: ${esc(s.hostServerToken)}</div>
-          <div class="row-actions row-actions--tight">
-            <button type="button" class="btn" data-action="copy-text" data-copy="${esc(hostIpHint)}" data-label="URL">${icon("copy")} Copy URL</button>
+          <div class="mono-box">Host URL: ${esc(hostIpHint)} · Token: ${esc(s.hostServerToken)}</div>
+          <div class="url-chip-list">
+            ${hostCandidateButtons || `<button type="button" class="btn" data-action="copy-text" data-copy="${esc(hostIpHint)}" data-label="URL">${icon("copy")} Copy URL</button>`}
             <button type="button" class="btn" data-action="copy-text" data-copy="${esc(s.hostServerToken)}" data-label="Token">${icon("copy")} Copy Token</button>
             <button type="button" class="btn" data-action="regen-host-token">${icon("refresh")} Đổi Token</button>
           </div>
         </div>
 
         <div class="form-card">
-          <span class="setting-row__label">${icon("plugConnected")} Đọc phiên từ máy Host (cấu hình trên PC công ty)</span>
+          <span class="setting-row__label">${icon("plugConnected")} Chế độ Client (máy kết nối tới Host)</span>
           <div class="form-grid-2">
             <div class="field">
-              <label class="field__label" for="remote-name-input">Tên tab hiển thị</label>
-              <input type="text" id="remote-name-input" class="text-input" value="${esc(s.remoteHostName)}" placeholder="Mac M4" />
+              <label class="field__label" for="remote-name-input">Tên tab Host</label>
+              <input type="text" id="remote-name-input" class="text-input" value="${esc(s.remoteHostName)}" placeholder="Host" />
             </div>
             <div class="field">
               <label class="field__label" for="remote-orca-env-select">ORCA Environment</label>
@@ -1014,15 +1053,15 @@ function renderSettingsPanel(): string {
             </div>
           </div>
           <div class="field">
-            <label class="field__label" for="remote-url-input">Địa chỉ Host Tailscale / LAN</label>
+            <label class="field__label" for="remote-url-input">Địa chỉ Tailscale / LAN của Host</label>
             <input type="text" id="remote-url-input" class="text-input" value="${esc(s.remoteHostUrl)}" placeholder="http://100.99.204.17:39471" />
           </div>
           <div class="field">
             <label class="field__label" for="remote-token-input">Pairing Token</label>
-            <input type="password" id="remote-token-input" class="text-input" value="${esc(s.remoteHostToken)}" placeholder="Dán token từ Mac M4" />
+            <input type="password" id="remote-token-input" class="text-input" value="${esc(s.remoteHostToken)}" placeholder="Dán token từ máy Host" />
           </div>
           <div class="row-between">
-            <span class="setting-row__hint">${state.remoteHost.connected ? "Đã kết nối thành công" : s.remoteHostUrl ? esc(state.remoteHost.error || "Chưa kết nối") : "Nhập URL và Token rồi lưu"}</span>
+            <span class="setting-row__hint">${state.remoteHost.connected ? "Đã kết nối Client - Host thành công" : s.remoteHostUrl ? esc(state.remoteHost.error || "Chưa kết nối") : "Nhập URL Tailscale và Token từ máy Host rồi lưu"}</span>
             <button type="button" class="btn btn--primary" id="save-remote-btn">Lưu &amp; Kết nối</button>
           </div>
         </div>
@@ -1206,14 +1245,20 @@ function renderModalContent(): string {
 
   const native = state?.nativeLogin;
   const waiting = signInState.active;
+  const modalHeading = reauthTargetEmail ? "Xác thực lại tài khoản Google" : "Thiết lập tài khoản Google";
   return `
     <div class="modal__head">
-      <h2 class="modal__title">Thiết lập tài khoản Google</h2>
+      <h2 class="modal__title">${modalHeading}</h2>
       <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
     </div>
     <div class="modal__body">
       ${
-        native?.signedIn && !waiting
+        reauthTargetEmail
+          ? `<div class="mono-box">Tài khoản cần xác thực lại: ${esc(reauthTargetEmail)}</div>`
+          : ""
+      }
+      ${
+        native?.signedIn && !waiting && !reauthTargetEmail
           ? `
             <div class="setting-row">
               <div class="setting-row__info">
@@ -1230,26 +1275,26 @@ function renderModalContent(): string {
         !waiting
           ? `
             <div class="field">
-              <span class="field__label">Đăng nhập tài khoản mới bằng Google Auth chính thức của <code>agy</code></span>
-              <span class="field__helper">Không trích xuất secret, hoàn toàn tuân thủ chính sách Google.</span>
+              <span class="field__label">Đăng nhập tài khoản bằng Google Auth chính thức của <code>agy</code></span>
+              <span class="field__helper">Nhấn nút bên dưới để mở trình duyệt 1 lần; sau khi chọn tài khoản Google, copy đoạn mã ("code into your application") rồi dán vào zSD.</span>
             </div>
             <button type="button" class="btn btn--primary" id="modal-start-signin-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
-              ${modalBusy ? "Đang khởi tạo…" : "Đăng nhập Google qua agy"}
+              ${modalBusy ? "Đang khởi tạo…" : reauthTargetEmail ? "Mở trình duyệt xác thực lại" : "Đăng nhập Google qua agy"}
             </button>
           `
           : `
             <div class="field">
-              <label class="field__label" for="oauth-code-input">Mã xác thực hoặc URL callback từ trình duyệt</label>
+              <label class="field__label" for="oauth-code-input">Dán mã xác thực ("code") hoặc URL callback từ trình duyệt</label>
               <input
                 type="text"
                 id="oauth-code-input"
                 class="text-input"
-                placeholder="https://antigravity.google/oauth-callback?code=…"
+                placeholder="4/0A... hoặc https://antigravity.google/oauth-callback?code=…"
                 value="${esc(modalCodeValue)}"
                 aria-invalid="${modalCodeError ? "true" : "false"}"
               />
               <span class="field__helper ${modalCodeError ? "field__helper--error" : ""}">
-                ${esc(modalCodeError || signInState.message || "Hoàn tất đăng nhập trên trình duyệt rồi dán URL/code vào đây.")}
+                ${esc(modalCodeError || signInState.message || "Sau khi chọn Google trên trình duyệt, copy đoạn code và dán vào đây rồi bấm Xác nhận & Lưu.")}
               </span>
             </div>
             <div class="row-between">
@@ -1290,7 +1335,7 @@ function render() {
 
   const stepLimit = s.sessionStepLimit || 800;
   const hasCriticalStep = state.telemetry.recentSessions.some((sess) => sess.stepCount >= stepLimit);
-  const remoteLabel = s.remoteHostName || "Mac M4";
+  const remoteLabel = s.remoteHostName || "Host";
 
   const mainHtml =
     activeTab === "quota"
@@ -1323,7 +1368,7 @@ function render() {
             ${icon(s.compactMode ? "maximize" : "layoutList")}
           </button>
           <button type="button" class="icon-btn" data-action="refresh-active" ${state.refreshing ? 'data-state="loading" disabled' : ""} aria-label="Cập nhật ngay" title="Cập nhật ngay">${icon("refresh")}</button>
-          <button type="button" class="icon-btn" data-action="hide-window" aria-label="Thu gọn xuống thanh menu" title="Thu gọn">${icon("minus")}</button>
+          <button type="button" class="icon-btn" data-action="hide-window" aria-label="Thu gọn xuống Dock / Khay hệ thống" title="Thu gọn">${icon("minus")}</button>
         </div>
       </header>
 
@@ -1369,6 +1414,24 @@ function render() {
   syncModal();
 }
 
+async function beginReauthFlow(email: string) {
+  reauthTargetEmail = email;
+  modalMode = "add";
+  modalCodeValue = "";
+  modalCodeError = "";
+  modalBusy = true;
+  modalOpen = true;
+  syncModal();
+  try {
+    signInState = await invoke<SignInFlowState>("start_google_sign_in");
+  } catch (err) {
+    modalCodeError = String(err);
+  } finally {
+    modalBusy = false;
+    syncModal();
+  }
+}
+
 function syncModal() {
   const dlg = document.getElementById("account-modal") as HTMLDialogElement | null;
   if (!dlg) return;
@@ -1379,17 +1442,24 @@ function syncModal() {
   dlg.innerHTML = renderModalContent();
   if (!dlg.open) dlg.showModal();
 
-  document.getElementById("modal-close-btn")?.addEventListener("click", () => {
+  const closeModalCleanly = () => {
     modalOpen = false;
     orcaTabSession = null;
+    reauthTargetEmail = "";
+    if (signInState.active) {
+      signInState = { active: false, phase: "idle", authUrl: null, message: null };
+      void invoke("cancel_google_sign_in");
+    }
     syncModal();
-  });
+  };
 
-  document.getElementById("modal-close-secondary")?.addEventListener("click", () => {
-    modalOpen = false;
-    orcaTabSession = null;
-    syncModal();
-  });
+  dlg.oncancel = (evt) => {
+    evt.preventDefault();
+    closeModalCleanly();
+  };
+
+  document.getElementById("modal-close-btn")?.addEventListener("click", closeModalCleanly);
+  document.getElementById("modal-close-secondary")?.addEventListener("click", closeModalCleanly);
 
   const renameInput = document.getElementById("rename-account-input") as HTMLInputElement | null;
   renameInput?.addEventListener("input", () => {
@@ -1769,13 +1839,21 @@ function bindEvents() {
             break;
           case "switch-account":
             if (el.dataset.id) {
-              switchingAccountId = el.dataset.id;
+              const targetId = el.dataset.id;
+              switchingAccountId = targetId;
               render();
-              state = await invoke<DashboardState>("switch_account", { accountId: el.dataset.id });
+              state = await invoke<DashboardState>("switch_account", { accountId: targetId });
               switchingAccountId = null;
               tabScrollTop.quota = 0;
               render();
+              const switched = state.accounts.find((a) => a.id === targetId);
+              if (switched && isAuthQuotaError(switched.lastQuota)) {
+                await beginReauthFlow(switched.email);
+              }
             }
+            break;
+          case "reauth-account":
+            await beginReauthFlow(el.dataset.email || "");
             break;
           case "open-orca-quick":
             if (el.dataset.id) {
@@ -1872,6 +1950,7 @@ function bindEvents() {
             render();
             break;
           case "open-add-dialog":
+            reauthTargetEmail = "";
             modalMode = "add";
             modalCodeError = "";
             modalOpen = true;
@@ -2028,7 +2107,7 @@ function bindEvents() {
   });
 
   document.getElementById("save-remote-btn")?.addEventListener("click", async () => {
-    const rName = (document.getElementById("remote-name-input") as HTMLInputElement | null)?.value || "Mac M4";
+    const rName = (document.getElementById("remote-name-input") as HTMLInputElement | null)?.value || "Host";
     const rUrl = (document.getElementById("remote-url-input") as HTMLInputElement | null)?.value || "";
     const rTok = (document.getElementById("remote-token-input") as HTMLInputElement | null)?.value || "";
     const rEnv = (document.getElementById("remote-orca-env-select") as HTMLSelectElement | null)?.value || "";

@@ -35,8 +35,8 @@ use crate::host_sync::{
 use crate::mcp::{check_zsd_mcp_status, install_zsd_mcp_servers};
 use crate::models::{
     AccountSummary, AppSettings, DashboardState, McpIntegrationStatus, OrcaAccountStatus,
-    OrcaEnvInfo, OrcaLiveAgent, OrcaSearchHit, OtaUpdateInfo, RemoteHostSnapshot, SignInFlowState,
-    TelemetrySummary, VaultFileData,
+    OrcaEnvInfo, OrcaLiveAgent, OrcaSearchHit, OtaUpdateInfo, QuotaSnapshot, RemoteHostSnapshot,
+    SignInFlowState, TelemetrySummary, VaultFileData,
 };
 use crate::orca::{
     fetch_orca_account_status, fetch_orca_environments, fetch_orca_live_agents,
@@ -123,12 +123,58 @@ fn load_settings() -> AppSettings {
         .ok()
         .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
         .unwrap_or_default();
+    let mut dirty = false;
     settings.orca_statusline_enabled = is_orca_statusline_active();
+    if settings.remote_host_name.trim().is_empty() || settings.remote_host_name.trim() == "Mac M4" {
+        settings.remote_host_name = "Host".to_string();
+        dirty = true;
+    }
     if settings.host_server_token.trim().is_empty() {
         settings.host_server_token = generate_pairing_token();
+        dirty = true;
+    }
+    if dirty {
         save_settings(&settings);
     }
     settings
+}
+
+fn is_quota_auth_error(snap: &Option<QuotaSnapshot>) -> bool {
+    let Some(s) = snap.as_ref() else {
+        return false;
+    };
+    if s.status != "error" {
+        return false;
+    }
+    let err = s.error.as_deref().unwrap_or("").to_lowercase();
+    err.contains("authentication")
+        || err.contains("not signed in")
+        || err.contains("invalid_grant")
+        || err.contains("revoked")
+        || err.contains("oauth")
+        || err.contains("hết hạn xác thực")
+}
+
+fn normalize_quota_snapshot(mut snap: QuotaSnapshot) -> QuotaSnapshot {
+    if is_quota_auth_error(&Some(snap.clone())) {
+        snap.error = Some(
+            "Hết hạn xác thực Google (authentication failed). Nhấn \"Xác thực lại\" để lấy mã & dán vào zSD."
+                .to_string(),
+        );
+    }
+    snap
+}
+
+fn show_main_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.show();
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
 }
 
 fn save_settings(settings: &AppSettings) {
@@ -275,8 +321,26 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
             .or_else(|| guard.vault.accounts.first().map(|a| a.id.clone()));
 
         let ids: Vec<String> = match scope {
-            "all" => guard.vault.accounts.iter().map(|a| a.id.clone()).collect(),
-            "active" => active_id.iter().cloned().collect(),
+            "all" => guard
+                .vault
+                .accounts
+                .iter()
+                .filter(|a| !is_quota_auth_error(&a.last_quota))
+                .map(|a| a.id.clone())
+                .collect(),
+            "active" => active_id
+                .iter()
+                .filter(|aid| {
+                    let expired = guard
+                        .vault
+                        .accounts
+                        .iter()
+                        .find(|a| &a.id == *aid)
+                        .is_some_and(|a| is_quota_auth_error(&a.last_quota));
+                    !expired
+                })
+                .cloned()
+                .collect(),
             specific => guard
                 .vault
                 .accounts
@@ -290,15 +354,27 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
 
     // If no saved accounts yet, probe native agy directly without touching vault
     if target_ids.is_empty() {
-        let snap = run_agy_usage();
-        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
-        if snap.status == "ok" {
-            let _ = capture_current_login_into_vault(&mut guard.vault, None);
-            if let Some(acc) = guard.vault.accounts.first_mut() {
-                acc.last_quota = Some(snap);
+        let has_vault_accounts = state
+            .inner
+            .lock()
+            .map(|g| !g.vault.accounts.is_empty())
+            .unwrap_or(false);
+        if !has_vault_accounts {
+            let snap = normalize_quota_snapshot(run_agy_usage());
+            let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            if snap.status == "ok" {
+                let _ = capture_current_login_into_vault(&mut guard.vault, None);
+                if let Some(acc) = guard.vault.accounts.first_mut() {
+                    acc.last_quota = Some(snap);
+                }
+                let _ = save_vault(&guard.vault);
             }
-            let _ = save_vault(&guard.vault);
         }
+        let next_orca = fetch_orca_account_status();
+        let next_ips = detect_local_ipv4_hints();
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        guard.orca_status = next_orca;
+        guard.local_ips = next_ips;
         guard.refreshing = false;
         guard.last_sync_ms = now_ms();
         let out = build_dashboard_state(&guard);
@@ -345,7 +421,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
                     }
                 }
             }
-            let snap = run_agy_usage();
+            let snap = normalize_quota_snapshot(run_agy_usage());
             if let Ok(mut guard) = state.inner.lock() {
                 if let Some(acc) = guard.vault.accounts.iter_mut().find(|a| a.id == id) {
                     acc.last_quota = Some(snap);
@@ -391,6 +467,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     let next_agents = fetch_orca_live_agents(env_opt);
     let next_remote = fetch_remote_host_snapshot(&remote_url, &remote_token);
     let next_mcp = check_zsd_mcp_status();
+    let next_ips = detect_local_ipv4_hints();
 
     let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
     pin_active_account_first(&mut guard.vault);
@@ -400,6 +477,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     guard.orca_live_agents = next_agents;
     guard.remote_host = next_remote;
     guard.mcp_status = next_mcp;
+    guard.local_ips = next_ips;
     if guard.orca_status.connected {
         guard.orca_detected = true;
     }
@@ -444,18 +522,24 @@ async fn switch_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<DashboardState, String> {
-    let (email, sync_orca, orca_known) = {
+    let (email, sync_orca, orca_known, already_auth_expired) = {
         let _probe = state
             .probe_lock
             .lock()
             .map_err(|_| "Probe mutex poisoned".to_string())?;
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
-        let (creds, email) = guard
+        let (creds, email, auth_err) = guard
             .vault
             .accounts
             .iter()
             .find(|a| a.id == account_id)
-            .map(|a| (a.credentials_json.clone(), a.email.clone()))
+            .map(|a| {
+                (
+                    a.credentials_json.clone(),
+                    a.email.clone(),
+                    is_quota_auth_error(&a.last_quota),
+                )
+            })
             .ok_or_else(|| "Account not found in vault".to_string())?;
 
         write_native_agy_credential(&creds)?;
@@ -468,7 +552,7 @@ async fn switch_account(
             .known_antigravity_emails
             .iter()
             .any(|e| e.eq_ignore_ascii_case(&email));
-        (email, sync, known)
+        (email, sync, known, auth_err)
     };
     if sync_orca && orca_known && !email.is_empty() {
         let email_c = email.clone();
@@ -480,6 +564,14 @@ async fn switch_account(
                 guard.orca_status = updated_orca;
             }
         }
+    }
+    if already_auth_expired {
+        let out = {
+            let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+            build_dashboard_state(&guard)
+        };
+        let _ = app.emit("zsd://state", out.clone());
+        return Ok(out);
     }
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
@@ -892,11 +984,13 @@ async fn refresh_remote_host(
             Some(orca_env.as_str())
         };
         let agents = fetch_orca_live_agents(env_opt);
+        let ips = detect_local_ipv4_hints();
         let out = {
             let mut guard = state_c.inner.lock().map_err(|_| "State poisoned".to_string())?;
             guard.remote_host = snap;
             guard.orca_environments = envs;
             guard.orca_live_agents = agents;
+            guard.local_ips = ips;
             build_dashboard_state(&guard)
         };
         let _ = app_c.emit("zsd://state", out.clone());
@@ -1193,12 +1287,13 @@ async fn start_google_sign_in(
     let bin = find_agy_binary()
         .ok_or_else(|| "Không tìm thấy lệnh `agy` trên máy.".to_string())?;
 
-    // Backup current native credential before starting new login
+    // Backup current native credential before starting new login & terminate any stale sign-in proc
     let prev_native = read_native_agy_credential().ok().flatten().map(|c| c.contents);
     {
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
-        if guard.sign_in_proc.is_some() {
-            return Ok(guard.sign_in_state.clone());
+        if let Some(mut stale) = guard.sign_in_proc.take() {
+            let _ = stale.child.kill();
+            let _ = stale.child.wait();
         }
         if prev_native.is_some() {
             let _ = capture_current_login_into_vault(&mut guard.vault, None);
@@ -1313,18 +1408,30 @@ async fn submit_google_sign_in_code(
             return Err("Đăng nhập Google với `agy` thất bại.".to_string());
         }
 
-        let new_id = {
+        let (new_id, email, sync_orca, known) = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
             let acc = capture_current_login_into_vault(&mut guard.vault, None)?;
+            if let Some(stored) = guard.vault.accounts.iter_mut().find(|a| a.id == acc.id) {
+                stored.last_quota = None;
+            }
+            pin_active_account_first(&mut guard.vault);
             save_vault(&guard.vault)?;
             guard.sign_in_state = SignInFlowState {
                 active: false,
                 phase: "signedIn".to_string(),
                 auth_url: None,
-                message: Some(format!("Đã thêm tài khoản {}", acc.email)),
+                message: Some(format!("Đã xác thực tài khoản {}", acc.email)),
             };
-            acc.id
+            let known = guard
+                .orca_status
+                .known_antigravity_emails
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&acc.email));
+            (acc.id, acc.email, guard.settings.sync_orca_on_switch, known)
         };
+        if sync_orca && known && !email.is_empty() {
+            let _ = select_orca_antigravity_account(&email);
+        }
         emit_sign_in_state(&app_clone, &state_clone);
         run_refresh_sync(&app_clone, &state_clone, &new_id)
     })
@@ -1604,11 +1711,12 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(win) = app.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
+                            let is_up = win.is_visible().unwrap_or(false)
+                                && !win.is_minimized().unwrap_or(false);
+                            if is_up {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                                show_main_window(app);
                             }
                         }
                     }
@@ -1616,11 +1724,12 @@ pub fn run() {
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
+                            let is_up = win.is_visible().unwrap_or(false)
+                                && !win.is_minimized().unwrap_or(false);
+                            if is_up {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.show();
-                                let _ = win.set_focus();
+                                show_main_window(app);
                             }
                         }
                     }
@@ -1741,6 +1850,11 @@ pub fn run() {
             hide_window,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running zSD");
+        .build(tauri::generate_context!())
+        .expect("error while building zSD")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app_handle);
+            }
+        });
 }
