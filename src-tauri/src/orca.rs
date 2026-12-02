@@ -651,13 +651,35 @@ pub fn find_active_antigravity_terminal() -> Result<OrcaTerminalInfo, String> {
     find_active_antigravity_terminal_in_env(None)
 }
 
-pub fn send_to_orca_terminal_in_env(
+fn extract_orca_error_string(stdout: &str) -> Option<(Option<String>, String)> {
+    let val = serde_json::from_str::<serde_json::Value>(stdout.trim()).ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+        return None;
+    }
+    let err_obj = val.get("error");
+    let code = err_obj
+        .and_then(|e| e.get("code"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let msg = err_obj
+        .and_then(|v| v.as_str())
+        .or_else(|| err_obj.and_then(|e| e.get("message")).and_then(|m| m.as_str()))
+        .unwrap_or("Không gửi được lệnh tới tab ORCA")
+        .to_string();
+    Some((code, msg))
+}
+
+fn run_orca_terminal_send(
     env_sel: Option<&str>,
     handle: &str,
-    text: &str,
+    text: Option<&str>,
     press_enter: bool,
-) -> Result<(), String> {
-    let mut args = vec!["terminal", "send", "--terminal", handle, "--text", text];
+) -> Result<(), (Option<String>, String)> {
+    let mut args = vec!["terminal", "send", "--terminal", handle];
+    if let Some(t) = text {
+        args.push("--text");
+        args.push(t);
+    }
     if press_enter {
         args.push("--enter");
     }
@@ -666,22 +688,128 @@ pub fn send_to_orca_terminal_in_env(
         args.push(env_name);
     }
     args.push("--json");
-    let stdout = run_orca_json(&args)?;
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-        if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-            let err = val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .or_else(|| {
-                    val.get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                })
-                .unwrap_or("Không gửi được lệnh tới tab ORCA");
-            return Err(err.to_string());
-        }
+    let stdout = run_orca_json(&args).map_err(|e| (None, e))?;
+    if let Some((code, msg)) = extract_orca_error_string(&stdout) {
+        return Err((code, msg));
     }
     Ok(())
+}
+
+/// ORCA blocks combined `--text` + `--enter` whenever a permission, trust, or OAuth prompt is open
+/// (`agent_prompt_blocked`). Sending raw text first and `--enter` separately satisfies ORCA's human-input rule.
+pub fn send_to_orca_terminal_separate_in_env(
+    env_sel: Option<&str>,
+    handle: &str,
+    text: &str,
+) -> Result<(), String> {
+    if !text.is_empty() {
+        run_orca_terminal_send(env_sel, handle, Some(text), false)
+            .map_err(|(_, msg)| msg)?;
+        std::thread::sleep(std::time::Duration::from_millis(90));
+    }
+    run_orca_terminal_send(env_sel, handle, None, true).map_err(|(_, msg)| msg)
+}
+
+pub fn send_to_orca_terminal_in_env(
+    env_sel: Option<&str>,
+    handle: &str,
+    text: &str,
+    press_enter: bool,
+) -> Result<(), String> {
+    match run_orca_terminal_send(env_sel, handle, Some(text), press_enter) {
+        Ok(()) => Ok(()),
+        Err((code, msg))
+            if press_enter
+                && (code.as_deref() == Some("agent_prompt_blocked")
+                    || msg.contains("agent_prompt_blocked")) =>
+        {
+            send_to_orca_terminal_separate_in_env(env_sel, handle, text)
+        }
+        Err((_, msg)) => Err(msg),
+    }
+}
+
+/// Exits a running `agy` CLI cleanly back to shell without closing bare shells (`\x04` would close bash/zsh).
+pub fn exit_running_agy_in_orca_terminal(env_sel: Option<&str>, handle: &str) -> Result<(), String> {
+    let _ = run_orca_terminal_send(env_sel, handle, Some("\x03"), false);
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    let _ = run_orca_terminal_send(env_sel, handle, Some("\x03"), false);
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    Ok(())
+}
+
+pub fn create_orca_agy_tab_in_env(
+    env_sel: Option<&str>,
+    command: &str,
+    title: Option<&str>,
+) -> Result<OrcaTerminalInfo, String> {
+    let clean_env = clean_env_opt(env_sel);
+    let build_and_run = |with_active_wt: bool| -> Result<String, String> {
+        let mut args = vec!["terminal", "create"];
+        if with_active_wt {
+            args.push("--worktree");
+            args.push("active");
+        }
+        args.push("--command");
+        args.push(command);
+        args.push("--focus");
+        args.push("--keep-open");
+        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--title");
+            args.push(t);
+        }
+        if let Some(env_name) = clean_env {
+            args.push("--environment");
+            args.push(env_name);
+        }
+        args.push("--json");
+        let stdout = run_orca_json(&args)?;
+        if let Some((_, err)) = extract_orca_error_string(&stdout) {
+            return Err(err);
+        }
+        Ok(stdout)
+    };
+
+    let stdout = build_and_run(true).or_else(|_| build_and_run(false))?;
+    let val: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("Không parse được kết quả tạo tab ORCA: {e}"))?;
+    let term_obj = val
+        .get("result")
+        .and_then(|r| r.get("terminal"))
+        .unwrap_or_else(|| val.get("result").unwrap_or(&val));
+    let handle = term_obj
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if handle.is_empty() {
+        return Err("ORCA không trả về handle tab terminal mới.".to_string());
+    }
+    let resolved_title = term_obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| title.unwrap_or("ORCA Tab").to_string());
+    let worktree_path = term_obj
+        .get("worktreePath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let tid = term_obj.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
+    let lid = term_obj.get("leafId").and_then(|v| v.as_str()).unwrap_or("");
+    let pane_key = if !tid.is_empty() && !lid.is_empty() {
+        Some(format!("{tid}:{lid}"))
+    } else {
+        None
+    };
+    Ok(OrcaTerminalInfo {
+        handle,
+        title: resolved_title,
+        worktree_path,
+        pane_key,
+    })
 }
 
 #[allow(dead_code)]
@@ -826,11 +954,26 @@ pub fn search_orca_sessions(query: &str, env_sel: Option<&str>) -> Result<Vec<Or
 }
 
 pub fn find_google_auth_url_in_text(text: &str) -> Option<String> {
-    for raw_line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, raw_line) in lines.iter().enumerate() {
         for token in raw_line.split_whitespace() {
             let clean = token.trim_matches(|c: char| c == '"' || c == '\'' || c == ')' || c == '>');
             if let Some(url) = extract_google_auth_url(clean) {
                 return Some(url);
+            }
+        }
+        // Reassemble OAuth URLs wrapped across multiple narrow terminal lines
+        if let Some(pos) = raw_line.find("https://accounts.google.com/o/oauth2/") {
+            let mut joined = raw_line[pos..].trim().to_string();
+            for cont in lines.iter().skip(idx + 1).take(10) {
+                let c = cont.trim();
+                if c.is_empty() || c.contains(' ') || c.starts_with("Then ") || c.starts_with("Paste ") {
+                    break;
+                }
+                joined.push_str(c);
+                if let Some(url) = extract_google_auth_url(&joined) {
+                    return Some(url);
+                }
             }
         }
     }
@@ -942,6 +1085,14 @@ mod tests {
         let txt = "Open browser:\n  https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=https://antigravity.google/oauth-callback&state=abc\nPaste code:";
         let found = find_google_auth_url_in_text(txt).expect("must extract oauth url");
         assert!(found.starts_with("https://accounts.google.com/o/oauth2/"));
+    }
+
+    #[test]
+    fn extracts_wrapped_oauth_url_from_terminal_read() {
+        let txt = "Open browser:\n  https://accounts.google.com/o/oauth2/auth?client_id=123\n  &redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback\n  &response_type=code&state=xyz\n\nThen paste code:";
+        let found = find_google_auth_url_in_text(txt).expect("must unwrap multi-line oauth url");
+        assert!(found.contains("response_type=code"));
+        assert!(found.ends_with("&state=xyz"));
     }
 
     #[test]

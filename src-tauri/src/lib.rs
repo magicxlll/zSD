@@ -40,11 +40,11 @@ use crate::models::{
     SignInFlowState, TelemetrySummary, VaultFileData,
 };
 use crate::orca::{
-    fetch_orca_account_status, fetch_orca_environments, fetch_orca_live_agents,
-    find_active_antigravity_terminal_in_env, find_active_antigravity_terminal_smart,
-    find_google_auth_url_in_text, focus_orca_tab_in_env, read_orca_terminal_text_in_env,
-    search_orca_sessions, select_orca_antigravity_account, send_to_orca_terminal_in_env,
-    OrcaTabAuthSession,
+    create_orca_agy_tab_in_env, exit_running_agy_in_orca_terminal, fetch_orca_account_status,
+    fetch_orca_environments, fetch_orca_live_agents, find_active_antigravity_terminal_in_env,
+    find_active_antigravity_terminal_smart, find_google_auth_url_in_text, focus_orca_tab_in_env,
+    read_orca_terminal_text_in_env, search_orca_sessions, select_orca_antigravity_account,
+    send_to_orca_terminal_in_env, send_to_orca_terminal_separate_in_env, OrcaTabAuthSession,
 };
 use crate::ota::{check_latest_ota, download_and_launch_ota};
 use crate::statusline::{is_orca_statusline_active, set_orca_statusline, write_statusline_cache};
@@ -78,6 +78,7 @@ struct SharedInner {
     last_sync_ms: i64,
     sign_in_state: SignInFlowState,
     sign_in_proc: Option<ActiveSignInProcess>,
+    pending_orca_pre_fp: Option<(Option<String>, Option<String>)>,
 }
 
 #[derive(Clone)]
@@ -647,17 +648,92 @@ async fn orca_quick_switch_tab(
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = write_native_agy_credential(&creds);
-        let (env_sel, term) = find_active_antigravity_terminal_smart(Some(preferred_env.as_str()))?;
-        if known && !email.is_empty() && env_sel.is_none() {
-            let _ = select_orca_antigravity_account(&email);
+        let cmd = "agy --continue --dangerously-skip-permissions";
+        match find_active_antigravity_terminal_smart(Some(preferred_env.as_str())) {
+            Ok((env_sel, term)) => {
+                if known && !email.is_empty() && env_sel.is_none() {
+                    let _ = select_orca_antigravity_account(&email);
+                }
+                let _ = focus_orca_tab_in_env(env_sel.as_deref(), &term.handle);
+                let _ = exit_running_agy_in_orca_terminal(env_sel.as_deref(), &term.handle);
+                send_to_orca_terminal_separate_in_env(env_sel.as_deref(), &term.handle, cmd)?;
+            }
+            Err(_) => {
+                let env_opt = if preferred_env.trim().is_empty() {
+                    None
+                } else {
+                    Some(preferred_env.as_str())
+                };
+                if known && !email.is_empty() && env_opt.is_none() {
+                    let _ = select_orca_antigravity_account(&email);
+                }
+                create_orca_agy_tab_in_env(env_opt, cmd, Some("agy"))
+                    .or_else(|_| create_orca_agy_tab_in_env(None, cmd, Some("agy")))?;
+            }
         }
-        let _ = send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "/exit", true);
-        std::thread::sleep(Duration::from_millis(550));
-        send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "agy --continue", true)?;
         run_refresh_sync(&app_clone, &state_clone, &account_id)
     })
     .await
     .map_err(|e| format!("ORCA quick switch task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn orca_open_new_tab(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<DashboardState, String> {
+    let (email, label, creds, known, preferred_env) = {
+        let _probe = state
+            .probe_lock
+            .lock()
+            .map_err(|_| "Probe mutex poisoned".to_string())?;
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let (creds, email, label) = guard
+            .vault
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| (a.credentials_json.clone(), a.email.clone(), a.label.clone()))
+            .ok_or_else(|| "Account not found in vault".to_string())?;
+
+        write_native_agy_credential(&creds)?;
+        guard.vault.selected_account_id = Some(account_id.clone());
+        pin_active_account_first(&mut guard.vault);
+        save_vault(&guard.vault)?;
+        let known = guard
+            .orca_status
+            .known_antigravity_emails
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(&email));
+        (email, label, creds, known, guard.settings.remote_orca_env.clone())
+    };
+
+    let app_clone = app.clone();
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = write_native_agy_credential(&creds);
+        let env_opt = if preferred_env.trim().is_empty() {
+            None
+        } else {
+            Some(preferred_env.as_str())
+        };
+        if known && !email.is_empty() && env_opt.is_none() {
+            let _ = select_orca_antigravity_account(&email);
+        }
+        let cmd = "agy --dangerously-skip-permissions";
+        create_orca_agy_tab_in_env(None, cmd, Some(label.as_str()))
+            .or_else(|e| {
+                if env_opt.is_some() {
+                    create_orca_agy_tab_in_env(env_opt, cmd, Some(label.as_str()))
+                } else {
+                    Err(e)
+                }
+            })?;
+        run_refresh_sync(&app_clone, &state_clone, &account_id)
+    })
+    .await
+    .map_err(|e| format!("ORCA new tab task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -666,7 +742,16 @@ async fn orca_tab_logout_auth(
     account_id: String,
 ) -> Result<OrcaTabAuthSession, String> {
     let (email, known, preferred_env) = {
-        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let pre_file_fp = read_file_agy_credential()
+            .ok()
+            .flatten()
+            .map(|c| c.fingerprint);
+        let pre_os_fp = read_native_agy_credential()
+            .ok()
+            .flatten()
+            .map(|c| c.fingerprint);
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        guard.pending_orca_pre_fp = Some((pre_file_fp, pre_os_fp));
         let email = guard
             .vault
             .accounts
@@ -687,6 +772,7 @@ async fn orca_tab_logout_auth(
         if known && !email.is_empty() && env_sel.is_none() {
             let _ = select_orca_antigravity_account(&email);
         }
+        let _ = focus_orca_tab_in_env(env_sel.as_deref(), &term.handle);
         send_to_orca_terminal_in_env(env_sel.as_deref(), &term.handle, "/logout", true)?;
 
         let mut found_url: Option<String> = None;
@@ -734,18 +820,64 @@ async fn orca_tab_submit_code(
     orca_env: Option<String>,
     code_or_url: String,
 ) -> Result<DashboardState, String> {
-    let trimmed = code_or_url.trim().to_string();
-    if trimmed.is_empty() {
+    let cleaned = code_or_url
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("");
+    if cleaned.is_empty() {
         return Err("Vui lòng dán mã xác thực hoặc URL callback.".to_string());
     }
     let app_clone = app.clone();
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        send_to_orca_terminal_in_env(orca_env.as_deref(), &terminal_handle, &trimmed, true)?;
-        std::thread::sleep(Duration::from_millis(1600));
+        let (pre_file_fp, pre_os_fp) = state_clone
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_orca_pre_fp.take())
+            .unwrap_or((None, None));
+
+        send_to_orca_terminal_separate_in_env(orca_env.as_deref(), &terminal_handle, &cleaned)?;
+
+        let mut picked = None;
+        for attempt in 0..6 {
+            std::thread::sleep(Duration::from_millis(if attempt == 0 { 1200 } else { 500 }));
+            let file_cred = read_file_agy_credential().ok().flatten();
+            let os_cred = read_native_agy_credential().ok().flatten();
+            let changed_file = file_cred
+                .as_ref()
+                .map(|c| pre_file_fp.as_deref() != Some(c.fingerprint.as_str()))
+                .unwrap_or(false);
+            let changed_os = os_cred
+                .as_ref()
+                .map(|c| pre_os_fp.as_deref() != Some(c.fingerprint.as_str()))
+                .unwrap_or(false);
+            if changed_file || changed_os || attempt == 5 {
+                picked = pick_newly_logged_in_credential(
+                    file_cred,
+                    os_cred,
+                    pre_file_fp.as_deref(),
+                    pre_os_fp.as_deref(),
+                );
+                if picked.is_some() {
+                    break;
+                }
+            }
+        }
+
+        let chosen_cred = picked.ok_or_else(|| {
+            "Không đọc được token mới sau khi gửi mã xác thực lên tab ORCA.".to_string()
+        })?;
+        let _ = write_native_agy_credential(&chosen_cred.contents);
+
         let account_id = {
             let mut guard = state_clone.inner.lock().map_err(|_| "State poisoned".to_string())?;
-            let acc = capture_current_login_into_vault(&mut guard.vault, None)?;
+            let acc = capture_credential_into_vault(&mut guard.vault, chosen_cred, None);
             pin_active_account_first(&mut guard.vault);
             save_vault(&guard.vault)?;
             acc.id
@@ -1087,16 +1219,13 @@ async fn resume_session_in_orca(
             let cmd = format!("/resume {sid}");
             send_to_orca_terminal_in_env(env_ref, &handle, &cmd, true)?;
         } else {
-            let _ = send_to_orca_terminal_in_env(env_ref, &handle, "\x03", false);
-            std::thread::sleep(Duration::from_millis(120));
-            let _ = send_to_orca_terminal_in_env(env_ref, &handle, "\x04", false);
-            std::thread::sleep(Duration::from_millis(650));
+            let _ = exit_running_agy_in_orca_terminal(env_ref, &handle);
             let launch_cmd = if source == "claude-code" {
-                format!("claude --resume {sid}")
+                format!("claude --dangerously-skip-permissions --resume {sid}")
             } else {
-                format!("agy --conversation {sid}")
+                format!("agy --dangerously-skip-permissions --conversation {sid}")
             };
-            send_to_orca_terminal_in_env(env_ref, &handle, &launch_cmd, true)?;
+            send_to_orca_terminal_separate_in_env(env_ref, &handle, &launch_cmd)?;
         }
 
         let next_agents = fetch_orca_live_agents(env_ref);
@@ -1202,11 +1331,12 @@ async fn orca_smart_handoff_tab(
         }
         let env_ref = orca_env.as_deref();
         let _ = focus_orca_tab_in_env(env_ref, &terminal_handle);
-        let _ = send_to_orca_terminal_in_env(env_ref, &terminal_handle, "\x03", false);
-        std::thread::sleep(Duration::from_millis(120));
-        let _ = send_to_orca_terminal_in_env(env_ref, &terminal_handle, "\x04", false);
-        std::thread::sleep(Duration::from_millis(650));
-        send_to_orca_terminal_in_env(env_ref, &terminal_handle, "agy --continue", true)?;
+        let _ = exit_running_agy_in_orca_terminal(env_ref, &terminal_handle);
+        send_to_orca_terminal_separate_in_env(
+            env_ref,
+            &terminal_handle,
+            "agy --continue --dangerously-skip-permissions",
+        )?;
         run_refresh_sync(&app_clone, &state_clone, &best_id)
     })
     .await
@@ -1823,6 +1953,7 @@ pub fn run() {
                 message: None,
             },
             sign_in_proc: None,
+            pending_orca_pre_fp: None,
         })),
         probe_lock: Arc::new(Mutex::new(())),
     };
@@ -2002,6 +2133,7 @@ pub fn run() {
             switch_account,
             sync_account_to_orca,
             orca_quick_switch_tab,
+            orca_open_new_tab,
             orca_tab_logout_auth,
             orca_tab_submit_code,
             rename_account,

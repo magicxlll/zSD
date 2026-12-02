@@ -1182,9 +1182,17 @@ function renderModalContent(): string {
 
           <div class="orca-action-card">
             <span class="orca-action-card__title">${icon("bolt")} Chuyển nhanh &amp; Mở lại agy trên tab ORCA</span>
-            <span class="orca-action-card__desc">Cập nhật credential từ Vault, đồng bộ ORCA sang tài khoản này, đóng phiên hiện tại và chạy <code>agy --continue</code> ngay trên tab ORCA đang mở (không cần Auth Google lại).</span>
+            <span class="orca-action-card__desc">Cập nhật credential từ Vault, đồng bộ ORCA sang tài khoản này, thoát phiên hiện tại và chạy <code>agy --continue --dangerously-skip-permissions</code> trên tab đang mở.</span>
             <button type="button" class="btn btn--primary" id="orca-quick-switch-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
               ${modalBusy ? "Đang chuyển tab ORCA…" : "Chuyển ngay trên tab ORCA"}
+            </button>
+          </div>
+
+          <div class="orca-action-card">
+            <span class="orca-action-card__title">${icon("plus")} Mở tab ORCA mới cho tài khoản này</span>
+            <span class="orca-action-card__desc">Kích hoạt tài khoản này và tạo tab terminal ORCA mới với <code>agy --dangerously-skip-permissions</code> (tự bỏ qua prompt quyền).</span>
+            <button type="button" class="btn" id="orca-new-tab-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
+              ${modalBusy ? "Đang mở tab ORCA mới…" : "Mở tab ORCA mới (--dangerously-skip-permissions)"}
             </button>
           </div>
 
@@ -1539,6 +1547,26 @@ function syncModal() {
     syncModal();
     try {
       state = await invoke<DashboardState>("orca_quick_switch_tab", {
+        accountId: orcaTargetId,
+      });
+      modalOpen = false;
+      orcaTabSession = null;
+      tabScrollTop.quota = 0;
+      render();
+    } catch (err) {
+      modalCodeError = String(err);
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("orca-new-tab-btn")?.addEventListener("click", async () => {
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("orca_open_new_tab", {
         accountId: orcaTargetId,
       });
       modalOpen = false;
