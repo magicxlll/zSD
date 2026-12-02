@@ -1315,6 +1315,9 @@ async fn start_google_sign_in(
         let mut cmd = Command::new(bin);
         cmd.args(["acp", "--login"])
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
+            .env("SSH_CLIENT", "127.0.0.1 1 22")
+            .env("SSH_TTY", "zsd-headless")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1514,6 +1517,11 @@ async fn cancel_google_sign_in(
     drop(guard);
     emit_sign_in_state(&app, &state);
     Ok(res)
+}
+
+#[tauri::command]
+async fn open_auth_url(url: String) -> Result<(), String> {
+    open_url_in_browser(url.trim())
 }
 
 #[tauri::command]
@@ -1915,6 +1923,7 @@ pub fn run() {
             install_ota_update_cmd,
             get_sign_in_state,
             start_google_sign_in,
+            open_auth_url,
             submit_google_sign_in_code,
             cancel_google_sign_in,
             hide_window,

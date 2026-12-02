@@ -99,8 +99,11 @@ pub fn run_agy_usage() -> QuotaSnapshot {
     };
 
     let mut cmd = Command::new(bin);
-    cmd.args(["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"])
+    cmd.args(["-p", "/usage", "--output-format", "json", "--print-timeout", "12s"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
+        .env("SSH_CLIENT", "127.0.0.1 1 22")
+        .env("SSH_TTY", "zsd-headless")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -272,8 +275,9 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "start", "", url]);
+        // rundll32 passes URL directly without cmd.exe interpreting `&` query separators
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
         configure_hidden_command(&mut cmd);
         cmd.spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;

@@ -87,7 +87,10 @@ function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
     msg.includes("invalid_grant") ||
     msg.includes("revoked") ||
     msg.includes("oauth") ||
-    msg.includes("hết hạn xác thực")
+    msg.includes("hết hạn xác thực") ||
+    msg.includes("token trong vault") ||
+    msg.includes("xác thực lại") ||
+    msg.includes("không đọc được /usage")
   );
 }
 
@@ -1279,6 +1282,16 @@ function renderModalContent(): string {
                 ${esc(modalCodeError || signInState.message || "Sau khi chọn Google trên trình duyệt, copy đoạn code và dán vào đây rồi bấm Xác nhận & Lưu.")}
               </span>
             </div>
+            ${
+              signInState.authUrl
+                ? `
+                  <div class="row-actions row-actions--tight">
+                    <button type="button" class="btn" id="modal-reopen-url-btn">${icon("login")} Mở lại trình duyệt</button>
+                    <button type="button" class="btn" id="modal-copy-url-btn">${icon("copy")} Copy link</button>
+                  </div>
+                `
+                : ""
+            }
             <div class="row-between">
               <button type="button" class="btn" id="modal-cancel-signin-btn" ${modalBusy ? "disabled" : ""}>Huỷ</button>
               <button type="button" class="btn btn--primary" id="modal-submit-code-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
@@ -1628,6 +1641,24 @@ function syncModal() {
     if (modalCodeError) modalCodeError = "";
   });
 
+  document.getElementById("modal-reopen-url-btn")?.addEventListener("click", async () => {
+    if (signInState.authUrl) {
+      try {
+        await invoke("open_auth_url", { url: signInState.authUrl });
+      } catch (err) {
+        modalCodeError = String(err);
+        syncModal();
+      }
+    }
+  });
+
+  document.getElementById("modal-copy-url-btn")?.addEventListener("click", async () => {
+    if (signInState.authUrl && navigator.clipboard) {
+      await navigator.clipboard.writeText(signInState.authUrl);
+      showToast("Đã copy Link Google Auth", true);
+    }
+  });
+
   document.getElementById("modal-cancel-signin-btn")?.addEventListener("click", async () => {
     modalBusy = true;
     syncModal();
@@ -1811,8 +1842,16 @@ function bindEvents() {
             break;
           case "refresh-one":
             if (el.dataset.id) {
-              state = await invoke<DashboardState>("refresh_quota", { scope: el.dataset.id });
+              const targetId = el.dataset.id;
+              const wasAuthError = isAuthQuotaError(
+                state?.accounts.find((a) => a.id === targetId)?.lastQuota
+              );
+              state = await invoke<DashboardState>("refresh_quota", { scope: targetId });
               render();
+              const updatedAcc = state.accounts.find((a) => a.id === targetId);
+              if (wasAuthError && updatedAcc && isAuthQuotaError(updatedAcc.lastQuota)) {
+                await beginReauthFlow(updatedAcc.email);
+              }
             }
             break;
           case "refresh-remote":
