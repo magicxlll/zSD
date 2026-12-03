@@ -2,6 +2,7 @@ import alertTriangle from "@tabler/icons/outline/alert-triangle.svg?raw";
 import arrowDown from "@tabler/icons/outline/arrow-down.svg?raw";
 import arrowUp from "@tabler/icons/outline/arrow-up.svg?raw";
 import bolt from "@tabler/icons/outline/bolt.svg?raw";
+import chartBar from "@tabler/icons/outline/chart-bar.svg?raw";
 import check from "@tabler/icons/outline/check.svg?raw";
 import copy from "@tabler/icons/outline/copy.svg?raw";
 import download from "@tabler/icons/outline/download.svg?raw";
@@ -21,6 +22,7 @@ import plus from "@tabler/icons/outline/plus.svg?raw";
 import refresh from "@tabler/icons/outline/refresh.svg?raw";
 import search from "@tabler/icons/outline/search.svg?raw";
 import server from "@tabler/icons/outline/server.svg?raw";
+import shieldCheck from "@tabler/icons/outline/shield-check.svg?raw";
 import terminal2 from "@tabler/icons/outline/terminal-2.svg?raw";
 import trash from "@tabler/icons/outline/trash.svg?raw";
 import x from "@tabler/icons/outline/x.svg?raw";
@@ -30,6 +32,7 @@ const RAW_ICONS = {
   arrowDown,
   arrowUp,
   bolt,
+  chartBar,
   check,
   copy,
   download,
@@ -49,6 +52,7 @@ const RAW_ICONS = {
   refresh,
   search,
   server,
+  shieldCheck,
   terminal2,
   trash,
   x,

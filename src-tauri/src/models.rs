@@ -112,6 +112,16 @@ pub struct SessionStat {
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
     pub primary_model: String,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub cache_saved_usd: f64,
+    #[serde(default)]
+    pub current_context: u64,
+    #[serde(default)]
+    pub optimum_score: u8,
+    #[serde(default)]
+    pub optimum_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -122,14 +132,22 @@ pub struct TelemetrySummary {
     pub five_hour_input_tokens: u64,
     pub five_hour_cache_read_tokens: u64,
     pub five_hour_output_tokens: u64,
+    #[serde(default)]
+    pub five_hour_cost_usd: f64,
     pub today_turns: u64,
     pub today_input_tokens: u64,
     pub today_cache_read_tokens: u64,
     pub today_output_tokens: u64,
+    #[serde(default)]
+    pub today_cost_usd: f64,
     pub week_turns: u64,
     pub week_input_tokens: u64,
     pub week_cache_read_tokens: u64,
     pub week_output_tokens: u64,
+    #[serde(default)]
+    pub week_cost_usd: f64,
+    #[serde(default)]
+    pub week_cache_saved_usd: f64,
     pub cache_hit_pct: f64,
     pub active_sessions: u64,
     pub claude_active_model: Option<String>,
@@ -163,6 +181,8 @@ pub struct AppSettings {
     pub session_step_limit: u64,
     #[serde(default = "default_true")]
     pub sync_orca_on_switch: bool,
+    #[serde(default = "default_true")]
+    pub policy_safe_mode: bool,
     #[serde(default)]
     pub window_width: Option<f64>,
     #[serde(default)]
@@ -196,6 +216,7 @@ impl Default for AppSettings {
             font_scale: 1.0,
             session_step_limit: 800,
             sync_orca_on_switch: true,
+            policy_safe_mode: true,
             window_width: None,
             window_height: None,
             host_server_enabled: false,

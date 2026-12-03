@@ -18,6 +18,7 @@ import type {
   OrcaTabAuthSession,
   QuotaBucket,
   QuotaSnapshot,
+  SessionAnalyticsReport,
   SessionStat,
   SignInFlowState,
   TelemetrySummary,
@@ -65,7 +66,7 @@ let pendingState: DashboardState | null = null;
 const tabScrollTop: Record<TabId, number> = { quota: 0, tokens: 0, remote: 0, settings: 0 };
 
 let modalOpen = false;
-let modalMode: "add" | "rename" | "orca" | "resume" = "add";
+let modalMode: "add" | "rename" | "orca" | "resume" | "analytics" = "add";
 let renameTargetId = "";
 let renameValue = "";
 let renameColor: AccountColorId = "cobalt";
@@ -78,6 +79,9 @@ let reauthTargetEmail = "";
 let modalCodeValue = "";
 let modalCodeError = "";
 let modalBusy = false;
+let analyticsReport: SessionAnalyticsReport | null = null;
+let analyticsLoading = false;
+let analyticsError = "";
 
 function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
   if (!quota || quota.status !== "error") return false;
@@ -151,6 +155,18 @@ function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
+}
+
+function fmtUsd(v: number): string {
+  if (!Number.isFinite(v) || v <= 0) return "$0.00";
+  if (v >= 1) return `$${v.toFixed(2)}`;
+  if (v >= 0.01) return `$${v.toFixed(3)}`;
+  return `$${v.toFixed(4)}`;
+}
+
+function fmtVnd(v: number, rate = 25_500): string {
+  if (!Number.isFinite(v) || v <= 0) return "0 ₫";
+  return `${Math.round(v * rate).toLocaleString("vi-VN")} ₫`;
 }
 
 function fmtResetCountdown(iso: string | null): string {
@@ -612,31 +628,45 @@ function renderSharedTelemetryBlocks(
             if (beacon.level !== "ok") highStepCount++;
             const srcTag = s.source === "claude-code" ? "Claude" : "AGY";
             const modelInfo = s.primaryModel && s.primaryModel !== "—" ? ` · ${s.primaryModel}` : "";
+            const optCls = `optimum-badge optimum-badge--${s.optimumState || "wait"}`;
+            const optScore = Number.isFinite(s.optimumScore) ? s.optimumScore : 100;
+            const costTag = s.estimatedCostUsd > 0 ? ` · ${fmtUsd(s.estimatedCostUsd)}` : "";
             return `
               <tr>
                 <td>
                   <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "[LIVE] " : ""}${esc(s.title)}</div>
-                  <span class="model-sub-id">${esc(srcTag + modelInfo)}</span>
+                  <span class="model-sub-id">${esc(srcTag + modelInfo + costTag)}</span>
                 </td>
                 <td class="num">
-                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit})">
+                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit}) · Điểm tối ưu ${optScore}/100">
                     <span class="beacon beacon--${beacon.level}" aria-label="${esc(beacon.text)}"></span>
                     <span>${s.stepCount}</span>
+                    <span class="${optCls}">${optScore}</span>
                   </span>
                 </td>
                 <td class="num">${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}</td>
                 <td class="num">
-                  <button
-                    type="button"
-                    class="icon-btn"
-                    data-action="open-resume-modal"
-                    data-sid="${esc(s.conversationId)}"
-                    data-title="${esc(s.title)}"
-                    data-source="${esc(s.source || "agy-cli")}"
-                    data-env="${esc(defaultEnv)}"
-                    aria-label="Mở phiên ${esc(s.title)} lên tab ORCA"
-                    title="Mở /resume lên tab ORCA"
-                  >${icon("playerPlay")}</button>
+                  <div class="row-actions row-actions--tight">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      data-action="open-session-analytics"
+                      data-sid="${esc(s.conversationId)}"
+                      aria-label="Phân tích phiên ${esc(s.title)}"
+                      title="Optimum Score, Chi phí & Biểu đồ phiên"
+                    >${icon("chartBar")}</button>
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      data-action="open-resume-modal"
+                      data-sid="${esc(s.conversationId)}"
+                      data-title="${esc(s.title)}"
+                      data-source="${esc(s.source || "agy-cli")}"
+                      data-env="${esc(defaultEnv)}"
+                      aria-label="Mở phiên ${esc(s.title)} lên tab ORCA"
+                      title="Mở /resume lên tab ORCA"
+                    >${icon("playerPlay")}</button>
+                  </div>
                 </td>
               </tr>
             `;
@@ -665,17 +695,17 @@ function renderSharedTelemetryBlocks(
       <div class="kpi-cell">
         <span class="kpi-cell__label">Cửa sổ 5 Giờ</span>
         <span class="kpi-cell__val">${fmtTokens(fiveHTotal)}</span>
-        <span class="kpi-cell__sub">${t.fiveHourTurns} turns</span>
+        <span class="kpi-cell__sub">${t.fiveHourTurns} turns · ${fmtUsd(t.fiveHourCostUsd || 0)}</span>
       </div>
       <div class="kpi-cell">
         <span class="kpi-cell__label">Cửa sổ 7 Ngày</span>
         <span class="kpi-cell__val">${fmtTokens(weekTotal)}</span>
-        <span class="kpi-cell__sub">${t.weekTurns} turns</span>
+        <span class="kpi-cell__sub">${t.weekTurns} turns · ${fmtUsd(t.weekCostUsd || 0)}</span>
       </div>
       <div class="kpi-cell">
         <span class="kpi-cell__label">Cache Hit</span>
         <span class="kpi-cell__val">${t.cacheHitPct.toFixed(1)}%</span>
-        <span class="kpi-cell__sub">${t.activeSessions} active</span>
+        <span class="kpi-cell__sub">Tiết kiệm ${fmtUsd(t.weekCacheSavedUsd || 0)}</span>
       </div>
     </div>
 
@@ -976,10 +1006,17 @@ function renderSettingsPanel(): string {
         <div class="settings-group">
           <div class="settings-item">
             <div class="setting-row__info">
-              <label class="setting-row__label" for="inactive-interval-select">Đồng bộ nền</label>
-              <span class="setting-row__hint">Giữ token tài khoản phụ nằm im, tránh OAuth flag</span>
+              <span class="setting-row__label">${icon("shieldCheck")} An toàn Chính sách Google (Policy-Safe)</span>
+              <span class="setting-row__hint">Khóa sync nền acc phụ, nghỉ ≥90s/turn, tự lùi khi gặp 429 — 0% tự xoay acc</span>
             </div>
-            <select class="select-input" id="inactive-interval-select">
+            ${renderSwitch("toggle-policy-safe", s.policySafeMode, "An toàn Chính sách Google")}
+          </div>
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <label class="setting-row__label" for="inactive-interval-select">Đồng bộ nền</label>
+              <span class="setting-row__hint">${s.policySafeMode ? "Đã khóa ở chế độ Chỉ Active (do bật Policy-Safe)" : "Giữ token tài khoản phụ nằm im, tránh OAuth flag"}</span>
+            </div>
+            <select class="select-input" id="inactive-interval-select" ${s.policySafeMode ? "disabled" : ""}>
               <option value="0" ${s.inactiveSyncMinutes === 0 ? "selected" : ""}>Chỉ Active (An toàn)</option>
               <option value="30" ${s.inactiveSyncMinutes === 30 ? "selected" : ""}>30 phút</option>
               <option value="60" ${s.inactiveSyncMinutes === 60 ? "selected" : ""}>60 phút</option>
@@ -1102,7 +1139,185 @@ function renderSettingsPanel(): string {
   `;
 }
 
+function renderAnalyticsChartSvg(r: SessionAnalyticsReport): string {
+  const steps = r.steps;
+  if (!steps.length) {
+    return `<p class="quota-note">Chưa có bước sử dụng token để vẽ biểu đồ.</p>`;
+  }
+  const w = 480;
+  const h = 136;
+  const padL = 6;
+  const padR = 6;
+  const padT = 10;
+  const padB = 18;
+  const innerW = w - padL - padR;
+  const innerH = h - padT - padB;
+  const maxCost = Math.max(...steps.map((s) => s.totalCost), 0.0001);
+  const maxCtx = Math.max(...steps.map((s) => s.totalInputTokens), r.ctxCrit || 200_000, 1);
+  const stepW = innerW / steps.length;
+  const barW = Math.max(2, Math.min(18, stepW * 0.72));
+
+  const bars = steps
+    .map((s, idx) => {
+      const x = padL + idx * stepW + (stepW - barW) / 2;
+      const hIn = (s.inputCost / maxCost) * innerH;
+      const hCache = (s.cacheCost / maxCost) * innerH;
+      const hOut = (s.outputCost / maxCost) * innerH;
+      const yOut = padT + innerH - hOut;
+      const yCache = yOut - hCache;
+      const yIn = yCache - hIn;
+      const tip = `Step #${s.stepIndex} (${s.model}): ${fmtUsd(s.totalCost)} · Ctx ${fmtTokens(s.totalInputTokens)} · Cache ${s.cacheHitPct.toFixed(0)}%`;
+      return `
+        <g>
+          <title>${esc(tip)}</title>
+          <rect x="${x.toFixed(1)}" y="${yIn.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hIn).toFixed(1)}" fill="var(--quota-gem-7d)" rx="1" />
+          <rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hCache).toFixed(1)}" fill="var(--color-ok)" />
+          <rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hOut).toFixed(1)}" fill="var(--quota-cld-5h)" rx="1" />
+        </g>
+      `;
+    })
+    .join("");
+
+  const polyPoints = steps
+    .map((s, idx) => {
+      const cx = padL + idx * stepW + stepW / 2;
+      const cy = padT + innerH - (s.totalInputTokens / maxCtx) * innerH;
+      return `${cx.toFixed(1)},${cy.toFixed(1)}`;
+    })
+    .join(" ");
+
+  const firstStep = steps[0]?.stepIndex ?? 0;
+  const lastStep = steps[steps.length - 1]?.stepIndex ?? 0;
+
+  return `
+    <div class="analytics-chart-wrap">
+      <svg class="analytics-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ chi phí từng step và tăng trưởng context">
+        <line x1="${padL}" y1="${padT + innerH}" x2="${w - padR}" y2="${padT + innerH}" stroke="var(--color-rule)" stroke-width="1" />
+        ${bars}
+        <polyline fill="none" stroke="var(--color-ink-2)" stroke-width="1.6" stroke-dasharray="3 2" points="${polyPoints}" />
+        <text x="${padL}" y="${h - 4}" fill="var(--color-muted)" font-size="9" font-family="var(--font-mono)">#${firstStep}</text>
+        <text x="${w - padR}" y="${h - 4}" fill="var(--color-muted)" font-size="9" font-family="var(--font-mono)" text-anchor="end">#${lastStep} · Max Ctx ${fmtTokens(maxCtx)}</text>
+      </svg>
+      <div class="analytics-legend">
+        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--quota-gem-7d)"></span>New Input</span>
+        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--color-ok)"></span>Cache</span>
+        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--quota-cld-5h)"></span>Output</span>
+        <span class="analytics-legend__item">— Ngữ cảnh (Ctx)</span>
+      </div>
+    </div>
+  `;
+}
+
+function buildAnalyticsCsv(r: SessionAnalyticsReport): string {
+  const header = "step_index,model,uncached_in,cached_in,output,total_in,delta_ctx,cache_hit_pct,total_cost_usd,cache_saved_usd";
+  const rows = r.steps.map(
+    (s) =>
+      `${s.stepIndex},"${s.model.replaceAll('"', '""')}",${s.uncachedInputTokens},${s.cachedTokens},${s.outputTokens},${s.totalInputTokens},${s.deltaContext},${s.cacheHitPct},${s.totalCost.toFixed(6)},${s.cacheSaved.toFixed(6)}`
+  );
+  return [header, ...rows].join("\n");
+}
+
 function renderModalContent(): string {
+  if (modalMode === "analytics") {
+    if (analyticsLoading) {
+      return `
+        <div class="modal__head">
+          <h2 class="modal__title">Phân tích phiên (Optimum &amp; Chi phí)</h2>
+          <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+        </div>
+        <div class="modal__body"><p class="quota-note">Đang phân tích transcript cục bộ…</p></div>
+      `;
+    }
+    if (analyticsError || !analyticsReport) {
+      return `
+        <div class="modal__head">
+          <h2 class="modal__title">Phân tích phiên</h2>
+          <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+        </div>
+        <div class="modal__body">
+          <p class="quota-note quota-note--error">${esc(analyticsError || "Không đọc được dữ liệu phiên.")}</p>
+        </div>
+      `;
+    }
+    const r = analyticsReport;
+    const o = r.optimum;
+    const modelRows = r.models
+      .map(
+        (m) => `
+          <tr>
+            <td>${esc(m.displayName || m.model)}</td>
+            <td class="num">${m.steps}</td>
+            <td class="num">${fmtTokens(m.inputTokens + m.outputTokens)}</td>
+            <td class="num">${fmtUsd(m.cost)}</td>
+          </tr>
+        `
+      )
+      .join("");
+    const toolPills =
+      r.tools.length > 0
+        ? r.tools
+            .slice(0, 10)
+            .map((tl) => `<span class="pill">${esc(tl.name)} ×${tl.count}</span>`)
+            .join("")
+        : `<span class="quota-note">Không có tool call.</span>`;
+
+    return `
+      <div class="modal__head">
+        <h2 class="modal__title">${esc(r.title)}</h2>
+        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+      </div>
+      <div class="modal__body">
+        <div class="policy-banner policy-banner--${esc(o.state)}">
+          <div class="row-between">
+            <span class="setting-row__label">Optimum Score: <strong>${o.score}/100</strong> · ${esc(o.label)}</span>
+            <span class="optimum-badge optimum-badge--${esc(o.state)}">${esc(r.primaryModel)}</span>
+          </div>
+          <span class="setting-row__hint">${esc(o.reason)}</span>
+        </div>
+
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <span class="kpi-cell__label">Chi phí ước tính</span>
+            <span class="kpi-cell__val">${fmtUsd(r.totalCost)}</span>
+            <span class="kpi-cell__sub">${esc(fmtVnd(r.totalCost, r.usdToVnd))}</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-cell__label">Tiết kiệm Cache</span>
+            <span class="kpi-cell__val">${fmtUsd(r.cacheSaved)}</span>
+            <span class="kpi-cell__sub">Hit ${r.cacheHitPct.toFixed(1)}%</span>
+          </div>
+          <div class="kpi-cell">
+            <span class="kpi-cell__label">Ngữ cảnh hiện tại</span>
+            <span class="kpi-cell__val">${fmtTokens(r.currentContext)}</span>
+            <span class="kpi-cell__sub">/ ${fmtTokens(r.ctxCrit)} (${o.ctxPct.toFixed(0)}%)</span>
+          </div>
+        </div>
+
+        ${renderAnalyticsChartSvg(r)}
+
+        <span class="setting-row__hint">Xu hướng chi phí: <strong>${esc(r.costTrend.trendLabel)}</strong> — ${esc(r.costTrend.summary)}</span>
+
+        <section class="section-block">
+          <h3 class="section-block__title">Models (${r.models.length})</h3>
+          <table class="spec-table">
+            <thead><tr><th>Model</th><th class="num">Steps</th><th class="num">Tokens</th><th class="num">USD</th></tr></thead>
+            <tbody>${modelRows}</tbody>
+          </table>
+        </section>
+
+        <section class="section-block">
+          <h3 class="section-block__title">Tools (${r.toolCalls} calls · ${r.userTurns} turns · ${r.errorCount} errs)</h3>
+          <div class="tool-pill-list">${toolPills}</div>
+        </section>
+
+        <div class="row-between">
+          <button type="button" class="btn" id="analytics-export-csv-btn">${icon("download")} Xuất CSV</button>
+          <button type="button" class="btn" id="modal-close-secondary">Đóng</button>
+        </div>
+      </div>
+    `;
+  }
+
   if (modalMode === "rename") {
     const swatches = ACCOUNT_COLORS.map(
       (c) => `
@@ -1384,6 +1599,7 @@ function render() {
 
   const agyLabel = state.agyVersion ? `agy ${state.agyVersion}` : "agy N/A";
   const syncLabel = state.refreshing ? "syncing…" : `sync ${fmtAge(state.lastSyncMs)}`;
+  const policyTag = s.policySafeMode ? "policy-safe" : "custom";
   const otaBadge = state.otaInfo.updateAvailable
     ? ` · Update ${state.otaInfo.latestVersion || ""}`
     : "";
@@ -1428,7 +1644,7 @@ function render() {
       </main>
 
       <footer class="foot-line">
-        <span class="foot-line__left">${esc(agyLabel)} · v${esc(state.appVersion)}${esc(otaBadge)}</span>
+        <span class="foot-line__left">${esc(agyLabel)} · v${esc(state.appVersion)} · ${esc(policyTag)}${esc(otaBadge)}</span>
         <span class="foot-line__right">${esc(s.tone)} · ${Math.round((s.fontScale || 1) * 100)}%</span>
       </footer>
     </div>
@@ -1470,11 +1686,35 @@ function syncModal() {
   const dlg = document.getElementById("account-modal") as HTMLDialogElement | null;
   if (!dlg) return;
   if (!modalOpen) {
+    dlg.classList.remove("modal--wide");
     if (dlg.open) dlg.close();
     return;
   }
+  dlg.classList.toggle("modal--wide", modalMode === "analytics");
   dlg.innerHTML = renderModalContent();
   if (!dlg.open) dlg.showModal();
+
+  document.getElementById("analytics-export-csv-btn")?.addEventListener("click", async () => {
+    if (!analyticsReport) return;
+    const csv = buildAnalyticsCsv(analyticsReport);
+    try {
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `zsd-session-${analyticsReport.sessionId.slice(0, 8)}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast("Đã xuất file CSV phân tích phiên", true);
+    } catch {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(csv);
+        showToast("Đã copy CSV vào clipboard", true);
+      }
+    }
+  });
 
   const closeModalCleanly = () => {
     modalOpen = false;
@@ -1979,6 +2219,28 @@ function bindEvents() {
               syncModal();
             }
             break;
+          case "open-session-analytics":
+            if (el.dataset.sid) {
+              modalMode = "analytics";
+              analyticsReport = null;
+              analyticsError = "";
+              analyticsLoading = true;
+              modalOpen = true;
+              syncModal();
+              try {
+                analyticsReport = await invoke<SessionAnalyticsReport>("analyze_session_cmd", {
+                  conversationId: el.dataset.sid,
+                });
+              } catch (err) {
+                analyticsError = String(err);
+              } finally {
+                analyticsLoading = false;
+                if (modalOpen && modalMode === "analytics") {
+                  syncModal();
+                }
+              }
+            }
+            break;
           case "open-resume-modal":
             if (el.dataset.sid) {
               modalMode = "resume";
@@ -2075,6 +2337,14 @@ function bindEvents() {
             if (state) {
               state = await invoke<DashboardState>("update_settings", {
                 patch: { orcaStatuslineEnabled: !state.settings.orcaStatuslineEnabled },
+              });
+              render();
+            }
+            break;
+          case "toggle-policy-safe":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { policySafeMode: !state.settings.policySafeMode },
               });
               render();
             }

@@ -8,6 +8,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::credentials::{claude_cli_dir, gemini_cli_dir, now_ms};
 use crate::models::{ModelTokenStat, SessionStat, TelemetrySummary};
+use crate::session_analytics::{compute_optimum_score, compute_step_cost, SessionStepPoint};
 
 #[derive(Debug, Clone)]
 struct CachedTranscript {
@@ -17,17 +18,26 @@ struct CachedTranscript {
     five_h_in: u64,
     five_h_cache: u64,
     five_h_out: u64,
+    five_h_cost: f64,
     today_turns: u64,
     today_in: u64,
     today_cache: u64,
     today_out: u64,
+    today_cost: f64,
     week_turns: u64,
     week_in: u64,
     week_cache: u64,
     week_out: u64,
+    week_cost: f64,
+    week_cache_saved: f64,
     total_in: u64,
     total_cache: u64,
     total_out: u64,
+    total_cost: f64,
+    total_cache_saved: f64,
+    current_context: u64,
+    optimum_score: u8,
+    optimum_state: String,
     total_turns: i64,
     primary_model: String,
     session_title: Option<String>,
@@ -195,26 +205,36 @@ impl TelemetryScanner {
         let mut five_h_in = 0u64;
         let mut five_h_cache = 0u64;
         let mut five_h_out = 0u64;
+        let mut five_h_cost = 0.0f64;
 
         let mut today_turns = 0u64;
         let mut today_in = 0u64;
         let mut today_cache = 0u64;
         let mut today_out = 0u64;
+        let mut today_cost = 0.0f64;
 
         let mut week_turns = 0u64;
         let mut week_in = 0u64;
         let mut week_cache = 0u64;
         let mut week_out = 0u64;
+        let mut week_cost = 0.0f64;
+        let mut week_cache_saved = 0.0f64;
 
         let mut agg_models: HashMap<(String, String), (u64, u64, u64, u64)> = HashMap::new();
-        let mut per_conv_totals: HashMap<String, (u64, u64, u64, String)> = HashMap::new();
+        let mut per_conv_totals: HashMap<String, (u64, u64, u64, String, f64, f64, u64, u8, String)> =
+            HashMap::new();
         let mut claude_sessions: Vec<SessionStat> = Vec::new();
         let mut observed_claude_models: Vec<(String, String)> = Vec::new();
 
-        // 1. Scan Antigravity CLI (~/.gemini/antigravity-cli)
+        // 1. Scan Antigravity CLI (~/.gemini/antigravity-cli) & Antigravity IDE (~/.gemini/antigravity)
         if let Ok(cli_dir) = gemini_cli_dir() {
             let summaries_db = cli_dir.join("conversation_summaries.db");
-            let brain_dir = cli_dir.join("brain");
+            let mut brain_roots = vec![cli_dir.join("brain")];
+            if let Some(desktop_brain) = cli_dir.parent().map(|p| p.join("antigravity").join("brain")) {
+                if desktop_brain.is_dir() {
+                    brain_roots.push(desktop_brain);
+                }
+            }
 
             if summaries_db.exists() {
                 if let Ok(conn) = Connection::open_with_flags(
@@ -247,10 +267,14 @@ impl TelemetryScanner {
                 }
             }
 
-            if brain_dir.is_dir() {
-                let db_id_set: std::collections::HashSet<String> =
-                    db_rows.iter().take(20).map(|r| r.0.clone()).collect();
-                if let Ok(entries) = fs::read_dir(&brain_dir) {
+            let db_id_set: std::collections::HashSet<String> =
+                db_rows.iter().take(20).map(|r| r.0.clone()).collect();
+            let mut seen_convs: HashMap<String, (u64, PathBuf)> = HashMap::new();
+            for b_root in brain_roots {
+                if !b_root.is_dir() {
+                    continue;
+                }
+                if let Ok(entries) = fs::read_dir(&b_root) {
                     for entry in entries.flatten() {
                         let conv_id = entry.file_name().to_string_lossy().to_string();
                         let transcript = entry
@@ -265,65 +289,87 @@ impl TelemetryScanner {
                             continue;
                         };
                         let mtime_secs = meta_mtime_secs(&meta);
-                        let size_bytes = meta.len();
                         let in_recent_db = db_id_set.contains(&conv_id);
                         if mtime_secs < week_cutoff_epoch && !in_recent_db {
                             continue;
                         }
-
-                        let parsed = if let Some(hit) = self
-                            .cache
-                            .get(&transcript)
-                            .filter(|c| c.mtime_secs == mtime_secs && c.size_bytes == size_bytes)
-                        {
-                            hit.clone()
-                        } else {
-                            let fresh = parse_agy_transcript(
-                                &transcript,
-                                mtime_secs,
-                                size_bytes,
-                                today_local,
-                                five_h_cutoff,
-                                week_cutoff,
-                            );
-                            self.cache.insert(transcript.clone(), fresh.clone());
-                            fresh
-                        };
-
-                        five_h_turns += parsed.five_h_turns;
-                        five_h_in += parsed.five_h_in;
-                        five_h_cache += parsed.five_h_cache;
-                        five_h_out += parsed.five_h_out;
-
-                        today_turns += parsed.today_turns;
-                        today_in += parsed.today_in;
-                        today_cache += parsed.today_cache;
-                        today_out += parsed.today_out;
-
-                        week_turns += parsed.week_turns;
-                        week_in += parsed.week_in;
-                        week_cache += parsed.week_cache;
-                        week_out += parsed.week_out;
-
-                        for (k, (t, i, c, o)) in &parsed.by_model_week {
-                            let slot = agg_models.entry(k.clone()).or_insert((0, 0, 0, 0));
-                            slot.0 += t;
-                            slot.1 += i;
-                            slot.2 += c;
-                            slot.3 += o;
+                        let replace = seen_convs
+                            .get(&conv_id)
+                            .map(|(old_m, _)| mtime_secs > *old_m)
+                            .unwrap_or(true);
+                        if replace {
+                            seen_convs.insert(conv_id, (mtime_secs, transcript));
                         }
-
-                        per_conv_totals.insert(
-                            conv_id,
-                            (
-                                parsed.total_in,
-                                parsed.total_cache,
-                                parsed.total_out,
-                                parsed.primary_model,
-                            ),
-                        );
                     }
                 }
+            }
+
+            for (conv_id, (mtime_secs, transcript)) in seen_convs {
+                let Ok(meta) = fs::metadata(&transcript) else {
+                    continue;
+                };
+                let size_bytes = meta.len();
+
+                let parsed = if let Some(hit) = self
+                    .cache
+                    .get(&transcript)
+                    .filter(|c| c.mtime_secs == mtime_secs && c.size_bytes == size_bytes)
+                {
+                    hit.clone()
+                } else {
+                    let fresh = parse_agy_transcript(
+                        &transcript,
+                        mtime_secs,
+                        size_bytes,
+                        today_local,
+                        five_h_cutoff,
+                        week_cutoff,
+                    );
+                    self.cache.insert(transcript.clone(), fresh.clone());
+                    fresh
+                };
+
+                five_h_turns += parsed.five_h_turns;
+                five_h_in += parsed.five_h_in;
+                five_h_cache += parsed.five_h_cache;
+                five_h_out += parsed.five_h_out;
+                five_h_cost += parsed.five_h_cost;
+
+                today_turns += parsed.today_turns;
+                today_in += parsed.today_in;
+                today_cache += parsed.today_cache;
+                today_out += parsed.today_out;
+                today_cost += parsed.today_cost;
+
+                week_turns += parsed.week_turns;
+                week_in += parsed.week_in;
+                week_cache += parsed.week_cache;
+                week_out += parsed.week_out;
+                week_cost += parsed.week_cost;
+                week_cache_saved += parsed.week_cache_saved;
+
+                for (k, (t, i, c, o)) in &parsed.by_model_week {
+                    let slot = agg_models.entry(k.clone()).or_insert((0, 0, 0, 0));
+                    slot.0 += t;
+                    slot.1 += i;
+                    slot.2 += c;
+                    slot.3 += o;
+                }
+
+                per_conv_totals.insert(
+                    conv_id,
+                    (
+                        parsed.total_in,
+                        parsed.total_cache,
+                        parsed.total_out,
+                        parsed.primary_model,
+                        parsed.total_cost,
+                        parsed.total_cache_saved,
+                        parsed.current_context,
+                        parsed.optimum_score,
+                        parsed.optimum_state,
+                    ),
+                );
             }
         }
 
@@ -395,16 +441,20 @@ impl TelemetryScanner {
                                     five_h_in += parsed.five_h_in;
                                     five_h_cache += parsed.five_h_cache;
                                     five_h_out += parsed.five_h_out;
+                                    five_h_cost += parsed.five_h_cost;
 
                                     today_turns += parsed.today_turns;
                                     today_in += parsed.today_in;
                                     today_cache += parsed.today_cache;
                                     today_out += parsed.today_out;
+                                    today_cost += parsed.today_cost;
 
                                     week_turns += parsed.week_turns;
                                     week_in += parsed.week_in;
                                     week_cache += parsed.week_cache;
                                     week_out += parsed.week_out;
+                                    week_cost += parsed.week_cost;
+                                    week_cache_saved += parsed.week_cache_saved;
 
                                     for (k, (t, i, c, o)) in &parsed.by_model_week {
                                         let slot = agg_models.entry(k.clone()).or_insert((0, 0, 0, 0));
@@ -435,6 +485,11 @@ impl TelemetryScanner {
                                             cache_read_tokens: parsed.total_cache,
                                             output_tokens: parsed.total_out,
                                             primary_model: parsed.primary_model.clone(),
+                                            estimated_cost_usd: parsed.total_cost,
+                                            cache_saved_usd: parsed.total_cache_saved,
+                                            current_context: parsed.current_context,
+                                            optimum_score: parsed.optimum_score,
+                                            optimum_state: parsed.optimum_state.clone(),
                                         });
                                     }
                                 }
@@ -478,11 +533,27 @@ impl TelemetryScanner {
             .into_iter()
             .take(12)
             .map(|(cid, title, last_modified, step_count, is_busy)| {
-                let (input_tokens, cache_read_tokens, output_tokens, primary_model) =
-                    per_conv_totals
-                        .get(&cid)
-                        .cloned()
-                        .unwrap_or((0, 0, 0, "—".to_string()));
+                let (
+                    input_tokens,
+                    cache_read_tokens,
+                    output_tokens,
+                    primary_model,
+                    estimated_cost_usd,
+                    cache_saved_usd,
+                    current_context,
+                    optimum_score,
+                    optimum_state,
+                ) = per_conv_totals.get(&cid).cloned().unwrap_or((
+                    0,
+                    0,
+                    0,
+                    "—".to_string(),
+                    0.0,
+                    0.0,
+                    0,
+                    100,
+                    "wait".to_string(),
+                ));
                 SessionStat {
                     conversation_id: cid,
                     title: if title.trim().is_empty() {
@@ -498,6 +569,11 @@ impl TelemetryScanner {
                     cache_read_tokens,
                     output_tokens,
                     primary_model,
+                    estimated_cost_usd,
+                    cache_saved_usd,
+                    current_context,
+                    optimum_score,
+                    optimum_state,
                 }
             })
             .collect();
@@ -515,14 +591,18 @@ impl TelemetryScanner {
             five_hour_input_tokens: five_h_in,
             five_hour_cache_read_tokens: five_h_cache,
             five_hour_output_tokens: five_h_out,
+            five_hour_cost_usd: five_h_cost,
             today_turns,
             today_input_tokens: today_in,
             today_cache_read_tokens: today_cache,
             today_output_tokens: today_out,
+            today_cost_usd: today_cost,
             week_turns,
             week_input_tokens: week_in,
             week_cache_read_tokens: week_cache,
             week_output_tokens: week_out,
+            week_cost_usd: week_cost,
+            week_cache_saved_usd: week_cache_saved,
             cache_hit_pct,
             active_sessions,
             claude_active_model,
@@ -549,17 +629,26 @@ fn empty_cached(mtime_secs: u64, size_bytes: u64) -> CachedTranscript {
         five_h_in: 0,
         five_h_cache: 0,
         five_h_out: 0,
+        five_h_cost: 0.0,
         today_turns: 0,
         today_in: 0,
         today_cache: 0,
         today_out: 0,
+        today_cost: 0.0,
         week_turns: 0,
         week_in: 0,
         week_cache: 0,
         week_out: 0,
+        week_cost: 0.0,
+        week_cache_saved: 0.0,
         total_in: 0,
         total_cache: 0,
         total_out: 0,
+        total_cost: 0.0,
+        total_cache_saved: 0.0,
+        current_context: 0,
+        optimum_score: 100,
+        optimum_state: "wait".to_string(),
         total_turns: 0,
         primary_model: "—".to_string(),
         session_title: None,
@@ -579,10 +668,13 @@ fn record_turn_buckets(
     today_local: chrono::NaiveDate,
     five_h_cutoff: DateTime<Utc>,
     week_cutoff: DateTime<Utc>,
-) {
+) -> f64 {
+    let cb = compute_step_cost(&model, in_tok, cache_tok, out_tok);
     out.total_in += in_tok;
     out.total_cache += cache_tok;
     out.total_out += out_tok;
+    out.total_cost += cb.total_cost;
+    out.total_cache_saved += cb.cache_saved;
     out.total_turns += 1;
 
     if ts_str > out.last_ts.as_str() {
@@ -597,18 +689,22 @@ fn record_turn_buckets(
             out.five_h_in += in_tok;
             out.five_h_cache += cache_tok;
             out.five_h_out += out_tok;
+            out.five_h_cost += cb.total_cost;
         }
         if dt_local.date_naive() == today_local {
             out.today_turns += 1;
             out.today_in += in_tok;
             out.today_cache += cache_tok;
             out.today_out += out_tok;
+            out.today_cost += cb.total_cost;
         }
         if dt_utc >= week_cutoff {
             out.week_turns += 1;
             out.week_in += in_tok;
             out.week_cache += cache_tok;
             out.week_out += out_tok;
+            out.week_cost += cb.total_cost;
+            out.week_cache_saved += cb.cache_saved;
             let slot = out
                 .by_model_week
                 .entry((source.to_string(), model))
@@ -619,6 +715,25 @@ fn record_turn_buckets(
             slot.3 += out_tok;
         }
     }
+    cb.total_cost
+}
+
+fn finalize_cached_optimum(
+    out: &mut CachedTranscript,
+    step_points: &[SessionStepPoint],
+    peak_ctx: u64,
+    user_turns: usize,
+) {
+    let total_in_all = out.total_in + out.total_cache;
+    let overall_cache_pct = if total_in_all > 0 {
+        (out.total_cache as f64 / total_in_all as f64) * 100.0
+    } else {
+        0.0
+    };
+    let opt = compute_optimum_score(step_points, peak_ctx, overall_cache_pct, user_turns);
+    out.current_context = opt.current_context;
+    out.optimum_score = opt.score;
+    out.optimum_state = opt.state;
 }
 
 fn parse_agy_transcript(
@@ -635,16 +750,27 @@ fn parse_agy_transcript(
     };
     let reader = BufReader::new(file);
     let mut last_model = String::new();
+    let mut user_turns = 0usize;
+    let mut peak_ctx = 0u64;
+    let mut step_points = Vec::new();
 
-    for line in reader.lines().map_while(Result::ok) {
-        if !line.contains("PLANNER_RESPONSE") {
+    for (line_no, line) in reader.lines().map_while(Result::ok).enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        if val.get("type").and_then(|t| t.as_str()) != Some("PLANNER_RESPONSE") {
-            continue;
+        let step_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if step_type == "USER_INPUT" {
+            user_turns += 1;
+        }
+        if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
+            let clean = m.trim();
+            if !clean.is_empty() && clean != "unknown" {
+                last_model = clean.to_string();
+            }
         }
 
         let in_tok = val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -653,21 +779,23 @@ fn parse_agy_transcript(
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let out_tok = val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-        let model = val
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        if !model.is_empty() && model != "unknown" {
-            last_model = model.clone();
+        let total_in = in_tok + cache_tok;
+        if total_in + out_tok == 0 {
+            continue;
         }
 
+        let model = if !last_model.is_empty() {
+            last_model.clone()
+        } else {
+            "unknown".to_string()
+        };
+        peak_ctx = peak_ctx.max(total_in);
+
         let ts_str = val.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-        record_turn_buckets(
+        let step_cost = record_turn_buckets(
             &mut out,
             "agy-cli",
-            model,
+            model.clone(),
             in_tok,
             cache_tok,
             out_tok,
@@ -676,11 +804,26 @@ fn parse_agy_transcript(
             five_h_cutoff,
             week_cutoff,
         );
+        step_points.push(SessionStepPoint {
+            step_index: val
+                .get("step_index")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(line_no),
+            model,
+            uncached_input_tokens: in_tok,
+            cached_tokens: cache_tok,
+            output_tokens: out_tok,
+            total_input_tokens: total_in,
+            total_cost: step_cost,
+            ..Default::default()
+        });
     }
 
     if !last_model.is_empty() {
         out.primary_model = last_model;
     }
+    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns);
     out
 }
 
@@ -698,8 +841,11 @@ fn parse_claude_jsonl(
     };
     let reader = BufReader::new(file);
     let mut last_model = String::new();
+    let mut user_turns = 0usize;
+    let mut peak_ctx = 0u64;
+    let mut step_points = Vec::new();
 
-    for line in reader.lines().map_while(Result::ok) {
+    for (line_no, line) in reader.lines().map_while(Result::ok).enumerate() {
         if let Some(cwd_idx) = line.find("\"cwd\"") {
             if out.session_title.is_none() && cwd_idx < 1024 {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -712,6 +858,9 @@ fn parse_claude_jsonl(
                     }
                 }
             }
+        }
+        if line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"") {
+            user_turns += 1;
         }
         if !line.contains("\"usage\"") || !line.contains("\"model\"") {
             continue;
@@ -759,12 +908,15 @@ fn parse_claude_jsonl(
             .unwrap_or(0);
 
         last_model = model_raw.to_string();
+        let uncached_in = input_base + cache_create;
+        let total_in = uncached_in + cache_read;
+        peak_ctx = peak_ctx.max(total_in);
         let ts_str = val.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-        record_turn_buckets(
+        let step_cost = record_turn_buckets(
             &mut out,
             "claude-code",
             model_raw.to_string(),
-            input_base + cache_create,
+            uncached_in,
             cache_read,
             out_tok,
             ts_str,
@@ -772,11 +924,22 @@ fn parse_claude_jsonl(
             five_h_cutoff,
             week_cutoff,
         );
+        step_points.push(SessionStepPoint {
+            step_index: line_no,
+            model: model_raw.to_string(),
+            uncached_input_tokens: uncached_in,
+            cached_tokens: cache_read,
+            output_tokens: out_tok,
+            total_input_tokens: total_in,
+            total_cost: step_cost,
+            ..Default::default()
+        });
     }
 
     if !last_model.is_empty() {
         out.primary_model = last_model;
     }
+    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns);
     out
 }
 

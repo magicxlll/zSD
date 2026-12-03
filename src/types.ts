@@ -75,6 +75,11 @@ export interface SessionStat {
   cacheReadTokens: number;
   outputTokens: number;
   primaryModel: string;
+  estimatedCostUsd: number;
+  cacheSavedUsd: number;
+  currentContext: number;
+  optimumScore: number;
+  optimumState: string;
 }
 
 export interface TelemetrySummary {
@@ -83,20 +88,117 @@ export interface TelemetrySummary {
   fiveHourInputTokens: number;
   fiveHourCacheReadTokens: number;
   fiveHourOutputTokens: number;
+  fiveHourCostUsd: number;
   todayTurns: number;
   todayInputTokens: number;
   todayCacheReadTokens: number;
   todayOutputTokens: number;
+  todayCostUsd: number;
   weekTurns: number;
   weekInputTokens: number;
   weekCacheReadTokens: number;
   weekOutputTokens: number;
+  weekCostUsd: number;
+  weekCacheSavedUsd: number;
   cacheHitPct: number;
   activeSessions: number;
   claudeActiveModel: string | null;
   agyActiveModel: string | null;
   models: ModelTokenStat[];
   recentSessions: SessionStat[];
+}
+
+export interface OptimumSummary {
+  state: string;
+  label: string;
+  score: number;
+  currentContext: number;
+  ctxPct: number;
+  marginalCost: number;
+  meanCost: number;
+  recentCachePct: number;
+  deltaUncached: number;
+  reason: string;
+}
+
+export interface CostTrendSummary {
+  minCost: number;
+  maxCost: number;
+  meanCost: number;
+  cvPct: number;
+  volatilityLabel: string;
+  slopePerStep: number;
+  firstHalfAvg: number;
+  secondHalfAvg: number;
+  halfChangePct: number;
+  trendState: string;
+  trendLabel: string;
+  summary: string;
+}
+
+export interface SessionStepPoint {
+  stepIndex: number;
+  model: string;
+  uncachedInputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  totalInputTokens: number;
+  deltaContext: number;
+  cacheHitPct: number;
+  inputCost: number;
+  cacheCost: number;
+  outputCost: number;
+  totalCost: number;
+  cacheSaved: number;
+  tools: string[];
+}
+
+export interface SessionModelBreakdown {
+  model: string;
+  displayName: string;
+  steps: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  cost: number;
+}
+
+export interface SessionToolStat {
+  name: string;
+  count: number;
+}
+
+export interface SessionAnalyticsReport {
+  sessionId: string;
+  title: string;
+  source: string;
+  primaryModel: string;
+  userTurns: number;
+  tokenSteps: number;
+  toolCalls: number;
+  errorCount: number;
+  durationSeconds: number;
+  usdToVnd: number;
+  inputTokens: number;
+  uncachedInputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheHitPct: number;
+  peakContext: number;
+  currentContext: number;
+  ctxCrit: number;
+  totalCost: number;
+  inputCost: number;
+  cacheCost: number;
+  outputCost: number;
+  cacheSaved: number;
+  costPerTurn: number;
+  optimum: OptimumSummary;
+  costTrend: CostTrendSummary;
+  models: SessionModelBreakdown[];
+  tools: SessionToolStat[];
+  steps: SessionStepPoint[];
 }
 
 export interface AppSettings {
@@ -110,6 +212,7 @@ export interface AppSettings {
   fontScale: number;
   sessionStepLimit: number;
   syncOrcaOnSwitch: boolean;
+  policySafeMode: boolean;
   windowWidth: number | null;
   windowHeight: number | null;
   hostServerEnabled: boolean;

@@ -5,11 +5,13 @@ mod mcp;
 mod models;
 mod orca;
 mod ota;
+mod session_analytics;
 mod statusline;
 mod telemetry;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
@@ -47,6 +49,7 @@ use crate::orca::{
     send_to_orca_terminal_in_env, send_to_orca_terminal_separate_in_env, OrcaTabAuthSession,
 };
 use crate::ota::{check_latest_ota, download_and_launch_ota};
+use crate::session_analytics::{analyze_session_by_id, SessionAnalyticsReport};
 use crate::statusline::{
     is_orca_statusline_active, set_orca_statusline, sync_and_migrate_statusline_if_active,
     write_statusline_cache,
@@ -82,6 +85,7 @@ struct SharedInner {
     sign_in_state: SignInFlowState,
     sign_in_proc: Option<ActiveSignInProcess>,
     pending_orca_pre_fp: Option<(Option<String>, Option<String>)>,
+    rate_limit_backoff: HashMap<String, (i64, u32)>,
 }
 
 #[derive(Clone)]
@@ -103,6 +107,7 @@ pub struct AppSettingsPatch {
     pub font_scale: Option<f64>,
     pub session_step_limit: Option<u64>,
     pub sync_orca_on_switch: Option<bool>,
+    pub policy_safe_mode: Option<bool>,
     pub host_server_enabled: Option<bool>,
     pub host_server_port: Option<u16>,
     pub remote_host_name: Option<String>,
@@ -145,6 +150,10 @@ fn load_settings() -> AppSettings {
         settings.inactive_sync_minutes = 0;
         dirty = true;
     }
+    if settings.policy_safe_mode && settings.inactive_sync_minutes > 0 {
+        settings.inactive_sync_minutes = 0;
+        dirty = true;
+    }
     if settings.host_server_token.trim().is_empty() {
         settings.host_server_token = generate_pairing_token();
         dirty = true;
@@ -163,6 +172,9 @@ fn is_quota_auth_error(snap: &Option<QuotaSnapshot>) -> bool {
         return false;
     }
     let err = s.error.as_deref().unwrap_or("").to_lowercase();
+    if err.contains("eligibility check failed") || err.contains("not eligible") {
+        return false;
+    }
     err.contains("authentication")
         || err.contains("not signed in")
         || err.contains("invalid_grant")
@@ -170,6 +182,39 @@ fn is_quota_auth_error(snap: &Option<QuotaSnapshot>) -> bool {
         || err.contains("oauth")
         || err.contains("hết hạn xác thực")
         || err.contains("token trong vault")
+}
+
+fn is_quota_eligibility_error(snap: &Option<QuotaSnapshot>) -> bool {
+    let Some(s) = snap.as_ref() else {
+        return false;
+    };
+    if s.status != "error" {
+        return false;
+    }
+    let err = s.error.as_deref().unwrap_or("").to_lowercase();
+    err.contains("eligibility check failed") || err.contains("not eligible")
+}
+
+fn is_quota_rate_limit_error(snap: &Option<QuotaSnapshot>) -> bool {
+    let Some(s) = snap.as_ref() else {
+        return false;
+    };
+    if s.status != "error" {
+        return false;
+    }
+    let err = s.error.as_deref().unwrap_or("").to_lowercase();
+    err.contains("429")
+        || err.contains("rate_limit")
+        || err.contains("rate limit")
+        || err.contains("resource_exhausted")
+        || err.contains("too many requests")
+}
+
+fn backoff_remaining_ms(backoff: &HashMap<String, (i64, u32)>, account_id: &str, now: i64) -> i64 {
+    backoff
+        .get(account_id)
+        .map(|(until, _)| (until - now).max(0))
+        .unwrap_or(0)
 }
 
 fn normalize_quota_snapshot(mut snap: QuotaSnapshot) -> QuotaSnapshot {
@@ -314,7 +359,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     }
     emit_state(app, state);
 
-    let (target_ids, active_id_opt) = {
+    let (target_ids, active_id_opt, pace_ms) = {
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
         // Auto-sync any active native login into vault if it's already a tracked account
         if let Ok(Some(native)) = read_native_agy_credential() {
@@ -337,24 +382,27 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
             .clone()
             .or_else(|| guard.vault.accounts.first().map(|a| a.id.clone()));
 
+        let now = now_ms();
         let ids: Vec<String> = match scope {
             "all" => guard
                 .vault
                 .accounts
                 .iter()
-                .filter(|a| !is_quota_auth_error(&a.last_quota))
+                .filter(|a| {
+                    !is_quota_auth_error(&a.last_quota)
+                        && !is_quota_eligibility_error(&a.last_quota)
+                        && backoff_remaining_ms(&guard.rate_limit_backoff, &a.id, now) == 0
+                })
                 .map(|a| a.id.clone())
                 .collect(),
             "active" => active_id
                 .iter()
                 .filter(|aid| {
-                    let expired = guard
-                        .vault
-                        .accounts
-                        .iter()
-                        .find(|a| &a.id == *aid)
-                        .is_some_and(|a| is_quota_auth_error(&a.last_quota));
-                    !expired
+                    let blocked = guard.vault.accounts.iter().find(|a| &a.id == *aid).is_some_and(|a| {
+                        is_quota_auth_error(&a.last_quota)
+                            || is_quota_eligibility_error(&a.last_quota)
+                    }) || backoff_remaining_ms(&guard.rate_limit_backoff, aid, now) > 0;
+                    !blocked
                 })
                 .cloned()
                 .collect(),
@@ -366,7 +414,12 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
                 .map(|a| a.id.clone())
                 .collect(),
         };
-        (ids, active_id)
+        let pace = if guard.settings.policy_safe_mode {
+            3000u64
+        } else {
+            1400u64
+        };
+        (ids, active_id, pace)
     };
 
     // If no saved accounts yet, probe native agy directly without touching vault
@@ -425,7 +478,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     for (idx, id) in ordered_ids.into_iter().enumerate() {
         if idx > 0 {
             // Pace sequential multi-account probes so OAuth endpoints & keyring aren't hammered
-            std::thread::sleep(Duration::from_millis(1400));
+            std::thread::sleep(Duration::from_millis(pace_ms));
             if total_targets > 2 && consecutive_auth_errors >= 2 {
                 break;
             }
@@ -451,6 +504,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
                 }
             }
             let snap = normalize_quota_snapshot(run_agy_usage());
+            let is_rate_limited = is_quota_rate_limit_error(&Some(snap.clone()));
             if is_quota_auth_error(&Some(snap.clone())) {
                 consecutive_auth_errors += 1;
             } else {
@@ -458,6 +512,24 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
             }
             let is_ok = snap.status == "ok";
             if let Ok(mut guard) = state.inner.lock() {
+                if is_ok {
+                    guard.rate_limit_backoff.remove(&id);
+                } else if is_rate_limited {
+                    let prev_strikes = guard
+                        .rate_limit_backoff
+                        .get(&id)
+                        .map(|(_, s)| *s)
+                        .unwrap_or(0);
+                    let strikes = prev_strikes.saturating_add(1);
+                    let cooldown_mins: i64 = match strikes {
+                        1 => 5,
+                        2 => 15,
+                        _ => 30,
+                    };
+                    guard
+                        .rate_limit_backoff
+                        .insert(id.clone(), (now_ms() + cooldown_mins * 60_000, strikes));
+                }
                 if let Some(acc) = guard.vault.accounts.iter_mut().find(|a| a.id == id) {
                     acc.last_quota = Some(snap);
                     acc.updated_at_ms = now_ms();
@@ -1030,6 +1102,12 @@ async fn update_settings(
         if let Some(sync_orca) = patch.sync_orca_on_switch {
             guard.settings.sync_orca_on_switch = sync_orca;
         }
+        if let Some(safe_mode) = patch.policy_safe_mode {
+            guard.settings.policy_safe_mode = safe_mode;
+        }
+        if guard.settings.policy_safe_mode {
+            guard.settings.inactive_sync_minutes = 0;
+        }
         if let Some(host_en) = patch.host_server_enabled {
             guard.settings.host_server_enabled = host_en;
         }
@@ -1421,6 +1499,13 @@ async fn install_ota_update_cmd(
 }
 
 #[tauri::command]
+async fn analyze_session_cmd(conversation_id: String) -> Result<SessionAnalyticsReport, String> {
+    tauri::async_runtime::spawn_blocking(move || analyze_session_by_id(&conversation_id))
+        .await
+        .map_err(|e| format!("Analyze session join failed: {e}"))?
+}
+
+#[tauri::command]
 async fn get_sign_in_state(state: State<'_, AppState>) -> Result<SignInFlowState, String> {
     let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
     Ok(guard.sign_in_state.clone())
@@ -1800,6 +1885,7 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
 
         let mut last_telemetry_scan = Instant::now() - Duration::from_secs(10);
         let mut pending_turn_probe_at: Option<Instant> = None;
+        let mut last_auto_turn_probe: Option<Instant> = None;
         let mut last_inactive_sync = Instant::now();
         let mut last_remote_poll = Instant::now();
 
@@ -1826,7 +1912,14 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                             guard.telemetry = guard.scanner.scan();
                             guard.host_server.update_telemetry(guard.telemetry.clone());
                             let active = guard.telemetry.active_sessions;
-                            if touches_agy && active == 0 && guard.settings.auto_refresh_on_turn {
+                            let cooldown_ok = if guard.settings.policy_safe_mode {
+                                last_auto_turn_probe
+                                    .map(|t| t.elapsed() >= Duration::from_secs(90))
+                                    .unwrap_or(true)
+                            } else {
+                                true
+                            };
+                            if touches_agy && active == 0 && guard.settings.auto_refresh_on_turn && cooldown_ok {
                                 pending_turn_probe_at = Some(Instant::now() + Duration::from_secs(4));
                             }
                             guard.settings.auto_refresh_on_turn
@@ -1843,6 +1936,7 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                     if let Some(due) = pending_turn_probe_at {
                         if Instant::now() >= due {
                             pending_turn_probe_at = None;
+                            last_auto_turn_probe = Some(Instant::now());
                             let _ = run_refresh_sync(&app, &state, "active");
                         }
                     }
@@ -1881,12 +1975,12 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                         emit_state(&app, &state);
                     }
 
-                    let mins = state
+                    let (mins, safe_mode) = state
                         .inner
                         .lock()
-                        .map(|g| g.settings.inactive_sync_minutes)
-                        .unwrap_or(0);
-                    if mins > 0 && last_inactive_sync.elapsed() >= Duration::from_secs(mins * 60) {
+                        .map(|g| (g.settings.inactive_sync_minutes, g.settings.policy_safe_mode))
+                        .unwrap_or((0, true));
+                    if !safe_mode && mins > 0 && last_inactive_sync.elapsed() >= Duration::from_secs(mins * 60) {
                         last_inactive_sync = Instant::now();
                         let has_accounts = state
                             .inner
@@ -1958,6 +2052,7 @@ pub fn run() {
             },
             sign_in_proc: None,
             pending_orca_pre_fp: None,
+            rate_limit_backoff: HashMap::new(),
         })),
         probe_lock: Arc::new(Mutex::new(())),
     };
@@ -2154,6 +2249,7 @@ pub fn run() {
             orca_smart_handoff_tab,
             search_orca_sessions_cmd,
             install_zsd_mcp_cmd,
+            analyze_session_cmd,
             check_ota_update_cmd,
             install_ota_update_cmd,
             get_sign_in_state,
@@ -2176,4 +2272,29 @@ pub fn run() {
                 let _ = (app_handle, event);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_err_snap(msg: &str) -> Option<QuotaSnapshot> {
+        Some(QuotaSnapshot {
+            fetched_at_ms: 0,
+            status: "error".to_string(),
+            error: Some(msg.to_string()),
+            description: None,
+            groups: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn classifies_rate_limit_and_eligibility_errors_safely() {
+        assert!(is_quota_rate_limit_error(&mk_err_snap("HTTP 429 Too Many Requests: RESOURCE_EXHAUSTED")));
+        assert!(!is_quota_rate_limit_error(&mk_err_snap("Quota OK")));
+
+        let elig = mk_err_snap("Eligibility check failed: Your current account is not eligible for Antigravity.");
+        assert!(is_quota_eligibility_error(&elig));
+        assert!(!is_quota_auth_error(&elig));
+    }
 }
