@@ -261,8 +261,14 @@ fn extract_error_envelope(stdout: &str) -> Option<String> {
     None
 }
 
+pub fn is_allowed_google_url(url: &str) -> bool {
+    url.starts_with("https://accounts.google.com/")
+        || url.starts_with("https://developers.google.com/")
+        || url.starts_with("https://support.google.com/")
+}
+
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://accounts.google.com/") {
+    if !is_allowed_google_url(url) {
         return Err("Refused non-Google OAuth URL".to_string());
     }
     #[cfg(target_os = "macos")]
@@ -340,5 +346,14 @@ mod tests {
         let extracted = extract_google_auth_url(noisy).unwrap();
         assert!(extracted.starts_with("https://accounts.google.com/o/oauth2/"));
         assert!(extracted.contains("response_type=code"));
+    }
+
+    #[test]
+    fn validates_allowed_google_verification_urls() {
+        assert!(is_allowed_google_url("https://accounts.google.com/v3/signin/continue?plt=abc"));
+        assert!(is_allowed_google_url("https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"));
+        assert!(is_allowed_google_url("https://support.google.com/accounts/answer/123"));
+        assert!(!is_allowed_google_url("http://accounts.google.com/v3/signin/continue"));
+        assert!(!is_allowed_google_url("https://evil.example.com/phish"));
     }
 }

@@ -784,6 +784,9 @@ p {
 
 .quota-note--error {
   color: var(--color-danger);
+  user-select: text;
+  -webkit-user-select: text;
+  overflow-wrap: anywhere;
 }
 
 /* Compact Mode Summary Strip */

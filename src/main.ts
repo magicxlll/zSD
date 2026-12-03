@@ -82,6 +82,9 @@ let modalBusy = false;
 function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
   if (!quota || quota.status !== "error") return false;
   const msg = (quota.error || "").toLowerCase();
+  if (msg.includes("eligibility check failed") || msg.includes("not eligible")) {
+    return false;
+  }
   return (
     msg.includes("authentication") ||
     msg.includes("not signed in") ||
@@ -93,6 +96,21 @@ function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
     msg.includes("xác thực lại") ||
     msg.includes("không đọc được /usage")
   );
+}
+
+function extractGoogleVerifyUrl(errorText: string): { cleanMessage: string; url: string | null } {
+  const m = errorText.match(/https:\/\/(?:accounts|developers|support)\.google\.com\/[^\s"'<>)]+/i);
+  if (!m) {
+    return { cleanMessage: errorText.trim(), url: null };
+  }
+  const rawUrl = m[0].replace(/[.,;]+$/, "");
+  const cleanMessage = errorText
+    .replace(m[0], "")
+    .replace(/(?:please\s+verify\s+your\s+account\s+in\s+your\s+browser\s+to\s+continue:\s*)+$/i, "Please verify your account in your browser to continue.")
+    .replace(/:\s*$/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return { cleanMessage, url: rawUrl };
 }
 
 function isTailscaleIp(ip: string): boolean {
@@ -333,14 +351,27 @@ function renderQuotaCard(acc: AccountSummary): string {
     bodyHtml = `<p class="quota-note">Chưa lấy dữ liệu quota. Nhấn Sync để cập nhật.</p>`;
   } else if (quota.status === "error") {
     const authErr = isAuthQuotaError(quota);
-    bodyHtml = authErr
-      ? `
+    const { cleanMessage, url: verifyUrl } = extractGoogleVerifyUrl(quota.error || "");
+    if (authErr) {
+      bodyHtml = `
         <div class="quota-err-row">
           <p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Hết hạn xác thực Google")}</p>
           <button type="button" class="btn btn--primary" data-action="reauth-account" data-email="${esc(acc.email)}">${icon("login")} Xác thực lại Google (dán mã)</button>
         </div>
-      `
-      : `<p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Không thể đọc /usage")}</p>`;
+      `;
+    } else if (verifyUrl) {
+      bodyHtml = `
+        <div class="quota-err-row">
+          <p class="quota-note quota-note--error">${esc(cleanMessage || "Tài khoản Google cần xác minh trên trình duyệt để sử dụng Antigravity.")}</p>
+          <div class="row-actions row-actions--tight">
+            <button type="button" class="btn btn--primary" data-action="open-external-url" data-url="${esc(verifyUrl)}">${icon("login")} Mở trang xác minh Google</button>
+            <button type="button" class="btn" data-action="copy-text" data-copy="${esc(verifyUrl)}" data-label="link xác minh">${icon("copy")} Copy link</button>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `<p class="quota-note quota-note--error">Lỗi: ${esc(quota.error || "Không thể đọc /usage")}</p>`;
+    }
   } else if (quota.groups.length === 0) {
     bodyHtml = `<p class="quota-note">Không có nhóm quota nào được trả về.</p>`;
   } else {
@@ -1928,6 +1959,12 @@ function bindEvents() {
             break;
           case "reauth-account":
             await beginReauthFlow(el.dataset.email || "");
+            break;
+          case "open-external-url":
+            if (el.dataset.url) {
+              await invoke("open_auth_url", { url: el.dataset.url });
+              showToast("Đã mở trang xác minh Google trên trình duyệt", true);
+            }
             break;
           case "open-orca-quick":
             if (el.dataset.id) {
