@@ -1,4 +1,4 @@
-export type ToneId = "technical" | "austere" | "utilitarian" | "luxury" | "eink";
+export type ToneId = "technical" | "austere" | "utilitarian" | "luxury" | "eink" | "analytics";
 
 export type AccountColorId =
   | "cobalt"

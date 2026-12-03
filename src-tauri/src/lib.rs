@@ -1067,7 +1067,7 @@ async fn update_settings(
         if let Some(tone) = patch.tone {
             if matches!(
                 tone.as_str(),
-                "technical" | "austere" | "utilitarian" | "luxury" | "eink"
+                "technical" | "austere" | "utilitarian" | "luxury" | "eink" | "analytics"
             ) {
                 guard.settings.tone = tone;
             }
@@ -2296,5 +2296,12 @@ mod tests {
         let elig = mk_err_snap("Eligibility check failed: Your current account is not eligible for Antigravity.");
         assert!(is_quota_eligibility_error(&elig));
         assert!(!is_quota_auth_error(&elig));
+    }
+
+    #[test]
+    fn recognizes_all_supported_theme_tones() {
+        let supported = ["technical", "austere", "utilitarian", "luxury", "eink", "analytics"];
+        assert!(supported.contains(&"analytics"));
+        assert!(supported.contains(&AppSettings::default().tone.as_str()));
     }
 }

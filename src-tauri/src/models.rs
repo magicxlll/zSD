@@ -167,7 +167,7 @@ fn default_remote_host_name() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
-    pub tone: String, // "technical" | "austere" | "utilitarian" | "luxury" | "eink"
+    pub tone: String, // "technical" | "austere" | "utilitarian" | "luxury" | "eink" | "analytics"
     pub pinned: bool,
     pub compact_mode: bool,
     #[serde(default)]

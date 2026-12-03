@@ -1,5 +1,5 @@
 /* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 */
-/* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury, eink) */
+/* Hallmark · genre: atmospheric · macrostructure: Workbench · theme: Midnight + studied-DNA · nav: N9 · footer: Ft2 · tone: technical (presets: technical, austere, utilitarian, luxury, eink, analytics from kninrin-droid/antigravity-session-analytics) */
 
 :root {
   color-scheme: dark;
@@ -68,6 +68,15 @@
   --color-ok: oklch(70% 0.075 155);
   --color-warn: oklch(74% 0.085 75);
   --color-danger: oklch(66% 0.115 24);
+
+  /* Semantic 6-color data visualization tokens (mineral defaults for dark themes) */
+  --chart-green: oklch(72% 0.105 160);
+  --chart-blue: oklch(70% 0.095 248);
+  --chart-cyan: oklch(74% 0.090 202);
+  --chart-purple: oklch(70% 0.095 292);
+  --chart-amber: oklch(76% 0.115 80);
+  --chart-rose: oklch(68% 0.135 18);
+  --card-shadow: none;
 
   /* Matte architectural per-account identity swatches (zero neon) */
   --acc-cobalt: oklch(68% 0.075 245);
@@ -175,6 +184,15 @@
   --color-warn: oklch(50.0% 0.120 64);
   --color-danger: oklch(47.5% 0.145 26);
 
+  /* E-Ink 6-color data visualization inks (print contrast >= 4.5:1 on ivory paper) */
+  --chart-green: oklch(45.5% 0.115 160);
+  --chart-blue: oklch(45.0% 0.130 250);
+  --chart-cyan: oklch(46.0% 0.105 204);
+  --chart-purple: oklch(46.0% 0.125 292);
+  --chart-amber: oklch(50.5% 0.130 70);
+  --chart-rose: oklch(47.5% 0.155 16);
+  --card-shadow: 0 1px 2px oklch(20% 0.010 80 / 0.06);
+
   /* E-Ink Kaleido muted pigment per-account swatches */
   --acc-cobalt: oklch(46.5% 0.115 245);
   --acc-emerald: oklch(47.0% 0.105 155);
@@ -196,4 +214,55 @@
   --dur-micro: 90ms;
   --dur-short: 150ms;
   --card-radius: var(--radius-sm);
+}
+
+/* Tone 6: Session Analytics — studied DNA (kninrin-droid/antigravity-session-analytics) · dark slate + 6-color observability */
+[data-tone="analytics"] {
+  color-scheme: dark;
+  --font-display: "IBM Plex Sans", ui-sans-serif, sans-serif;
+  --color-paper: oklch(19.5% 0.006 260);
+  --color-paper-2: oklch(23.2% 0.007 260);
+  --color-paper-3: oklch(27.0% 0.008 260);
+  --color-rule: oklch(31.5% 0.008 260);
+  --color-rule-2: oklch(40.0% 0.010 260);
+  --color-ink: oklch(93.5% 0.005 255);
+  --color-ink-2: oklch(84.0% 0.006 255);
+  --color-muted: oklch(72.0% 0.008 255);
+  --color-accent: oklch(72.0% 0.135 250);
+  --color-accent-soft: oklch(72.0% 0.135 250 / 0.14);
+  --color-accent-ink: oklch(16.0% 0.010 260);
+  --color-focus: oklch(78.0% 0.140 250);
+  --color-scrim: oklch(8% 0.006 260 / 0.72);
+
+  --color-ok: oklch(78.0% 0.145 162);
+  --color-warn: oklch(82.0% 0.155 82);
+  --color-danger: oklch(71.0% 0.165 14);
+
+  --chart-green: oklch(78.0% 0.145 162);
+  --chart-blue: oklch(72.0% 0.135 250);
+  --chart-cyan: oklch(79.0% 0.125 205);
+  --chart-purple: oklch(73.0% 0.135 292);
+  --chart-amber: oklch(82.0% 0.155 82);
+  --chart-rose: oklch(71.0% 0.165 14);
+
+  --acc-cobalt: oklch(72.0% 0.135 250);
+  --acc-emerald: oklch(78.0% 0.145 162);
+  --acc-amber: oklch(82.0% 0.155 82);
+  --acc-violet: oklch(73.0% 0.135 292);
+  --acc-coral: oklch(71.0% 0.155 24);
+  --acc-cyan: oklch(79.0% 0.125 205);
+  --acc-magenta: oklch(72.0% 0.145 348);
+  --acc-lime: oklch(78.0% 0.135 130);
+
+  --quota-gem-5h: oklch(79.0% 0.125 205);
+  --quota-gem-7d: oklch(72.0% 0.135 250);
+  --quota-cld-5h: oklch(82.0% 0.155 82);
+  --quota-cld-7d: oklch(73.0% 0.135 292);
+  --quota-other-1: oklch(78.0% 0.145 162);
+  --quota-other-2: oklch(71.0% 0.165 14);
+
+  --card-radius: 12px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --card-shadow: 0 1px 3px oklch(5% 0.005 260 / 0.30), inset 0 1px 0 oklch(98% 0.002 260 / 0.05);
 }

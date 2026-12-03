@@ -20,6 +20,7 @@ import type {
   QuotaSnapshot,
   SessionAnalyticsReport,
   SessionStat,
+  SessionStepPoint,
   SignInFlowState,
   TelemetrySummary,
   ToneId,
@@ -33,6 +34,7 @@ const TONE_OPTIONS: { id: ToneId; name: string; desc: string }[] = [
   { id: "utilitarian", name: "Utilitarian", desc: "Mineral pine · High density" },
   { id: "luxury", name: "Luxury", desc: "Charcoal foundry · Brushed brass" },
   { id: "eink", name: "E-Ink Color", desc: "Light mode · Giấy trắng ngà & màu E-Ink" },
+  { id: "analytics", name: "Session Analytics", desc: "Telemetry dark · Biểu đồ trực quan 6 màu" },
 ];
 
 const ACCOUNT_COLORS: { id: AccountColorId; label: string }[] = [
@@ -82,6 +84,11 @@ let modalBusy = false;
 let analyticsReport: SessionAnalyticsReport | null = null;
 let analyticsLoading = false;
 let analyticsError = "";
+let analyticsSubTab: "steps" | "models" = "steps";
+let analyticsHighlightStep: number | null = null;
+let analyticsExpandedStep: number | null = null;
+let analyticsTrendOpen = false;
+let analyticsHeroOpen = false;
 
 function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
   if (!quota || quota.status !== "error") return false;
@@ -583,6 +590,31 @@ function renderQuotaPanel(): string {
   `;
 }
 
+function getOptimumColorVar(optState: string): string {
+  if (optState === "ok") return "var(--chart-green)";
+  if (optState === "near") return "var(--chart-amber)";
+  if (optState === "new") return "var(--chart-rose)";
+  return "var(--color-muted)";
+}
+
+function renderMiniOptimumRing(score: number, optState: string): string {
+  const safeScore = Math.max(0, Math.min(100, Math.round(score)));
+  const r = 8.5;
+  const circ = 2 * Math.PI * r;
+  const dash = circ * (1 - safeScore / 100);
+  const strokeColor = getOptimumColorVar(optState);
+  return `
+    <span class="mini-ring">
+      <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+        <circle cx="11" cy="11" r="${r}" fill="none" stroke="var(--color-rule)" stroke-width="2.4" />
+        <circle cx="11" cy="11" r="${r}" fill="none" stroke="${strokeColor}" stroke-width="2.4"
+          stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${dash.toFixed(1)}" stroke-linecap="round" />
+      </svg>
+      <span class="mini-ring__val" style="color: ${strokeColor}">${safeScore}</span>
+    </span>
+  `;
+}
+
 function renderSharedTelemetryBlocks(
   t: TelemetrySummary,
   stepLimit: number,
@@ -590,6 +622,10 @@ function renderSharedTelemetryBlocks(
 ): string {
   const fiveHTotal = t.fiveHourInputTokens + t.fiveHourCacheReadTokens + t.fiveHourOutputTokens;
   const weekTotal = t.weekInputTokens + t.weekCacheReadTokens + t.weekOutputTokens;
+  const maxModelTotal = Math.max(
+    1,
+    ...t.models.map((m) => m.inputTokens + m.cacheReadTokens + m.outputTokens)
+  );
 
   const modelRows =
     t.models.length > 0
@@ -600,6 +636,11 @@ function renderSharedTelemetryBlocks(
                 ? `<span class="pill pill--source pill--claude">Claude</span>`
                 : `<span class="pill pill--source pill--agy">AGY</span>`;
             const title = m.displayName || m.model;
+            const modTot = m.inputTokens + m.cacheReadTokens + m.outputTokens;
+            const scaleW = Math.max(6, Math.min(100, (modTot / maxModelTotal) * 100));
+            const pIn = modTot > 0 ? (m.inputTokens / modTot) * 100 : 0;
+            const pCa = modTot > 0 ? (m.cacheReadTokens / modTot) * 100 : 0;
+            const pOut = modTot > 0 ? (m.outputTokens / modTot) * 100 : 0;
             return `
               <tr>
                 <td>
@@ -608,6 +649,13 @@ function renderSharedTelemetryBlocks(
                     <span>${esc(title)}</span>
                   </div>
                   <span class="model-sub-id">${esc(m.model)}</span>
+                  <div class="tokbar" title="Tỷ lệ Input Mới / Cache / Output (${fmtTokens(modTot)} tok)">
+                    <div class="tokbar__track" style="width: ${scaleW.toFixed(1)}%">
+                      ${pIn > 0.2 ? `<i class="tokbar__in" style="width: ${pIn.toFixed(1)}%"></i>` : ""}
+                      ${pCa > 0.2 ? `<i class="tokbar__cache" style="width: ${pCa.toFixed(1)}%"></i>` : ""}
+                      ${pOut > 0.2 ? `<i class="tokbar__out" style="width: ${pOut.toFixed(1)}%"></i>` : ""}
+                    </div>
+                  </div>
                 </td>
                 <td class="num">${m.turns}</td>
                 <td class="num">${fmtTokens(m.inputTokens)}</td>
@@ -628,20 +676,35 @@ function renderSharedTelemetryBlocks(
             if (beacon.level !== "ok") highStepCount++;
             const srcTag = s.source === "claude-code" ? "Claude" : "AGY";
             const modelInfo = s.primaryModel && s.primaryModel !== "—" ? ` · ${s.primaryModel}` : "";
-            const optCls = `optimum-badge optimum-badge--${s.optimumState || "wait"}`;
+            const optState = s.optimumState || "wait";
             const optScore = Number.isFinite(s.optimumScore) ? s.optimumScore : 100;
             const costTag = s.estimatedCostUsd > 0 ? ` · ${fmtUsd(s.estimatedCostUsd)}` : "";
+            const ctxPct = s.currentContext > 0 ? Math.min(100, (s.currentContext / 200_000) * 100) : 0;
+            const ctxBarColor =
+              ctxPct >= 90 ? "var(--chart-rose)" : ctxPct >= 75 ? "var(--chart-amber)" : "var(--chart-blue)";
+            const ctxMiniHtml =
+              s.currentContext > 0
+                ? `<div class="ctx-mini" title="Ngữ cảnh hiện tại ${fmtTokens(s.currentContext)} / 200K"><i class="ctx-mini__fill" style="width: ${ctxPct.toFixed(1)}%; background-color: ${ctxBarColor}"></i></div>`
+                : "";
             return `
               <tr>
                 <td>
                   <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "[LIVE] " : ""}${esc(s.title)}</div>
                   <span class="model-sub-id">${esc(srcTag + modelInfo + costTag)}</span>
+                  ${ctxMiniHtml}
                 </td>
                 <td class="num">
-                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit}) · Điểm tối ưu ${optScore}/100">
+                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit}) · Optimum ${optScore}/100">
                     <span class="beacon beacon--${beacon.level}" aria-label="${esc(beacon.text)}"></span>
                     <span>${s.stepCount}</span>
-                    <span class="${optCls}">${optScore}</span>
+                    <button
+                      type="button"
+                      class="mini-ring-btn"
+                      data-action="open-session-analytics"
+                      data-sid="${esc(s.conversationId)}"
+                      aria-label="Optimum ${optScore}/100 · Mở phân tích phiên ${esc(s.title)}"
+                      title="Optimum ${optScore}/100 · Bấm xem biểu đồ chi tiết"
+                    >${renderMiniOptimumRing(optScore, optState)}</button>
                   </span>
                 </td>
                 <td class="num">${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}</td>
@@ -679,6 +742,31 @@ function renderSharedTelemetryBlocks(
       ? `<span class="pill pill--warn">${icon("alertTriangle")} ${highStepCount} phiên gần/vượt ${stepLimit} step</span>`
       : `<span class="pill pill--active">${icon("check")} Step tối ưu (&lt;${stepLimit})</span>`;
 
+  const pWeekIn = weekTotal > 0 ? (t.weekInputTokens / weekTotal) * 100 : 0;
+  const pWeekCa = weekTotal > 0 ? (t.weekCacheReadTokens / weekTotal) * 100 : 0;
+  const pWeekOut = weekTotal > 0 ? (t.weekOutputTokens / weekTotal) * 100 : 0;
+  const compositionHtml =
+    weekTotal > 0
+      ? `
+        <div class="comp-card">
+          <div class="comp-card__hdr">
+            <span class="comp-card__title">Cơ cấu Token 7 ngày</span>
+            <span class="comp-card__save">Tiết kiệm ${fmtUsd(t.weekCacheSavedUsd || 0)} nhờ Cache</span>
+          </div>
+          <div class="comp-track">
+            ${pWeekIn > 0.2 ? `<i class="comp-seg comp-seg--in" style="width: ${pWeekIn.toFixed(1)}%"></i>` : ""}
+            ${pWeekCa > 0.2 ? `<i class="comp-seg comp-seg--cache" style="width: ${pWeekCa.toFixed(1)}%"></i>` : ""}
+            ${pWeekOut > 0.2 ? `<i class="comp-seg comp-seg--out" style="width: ${pWeekOut.toFixed(1)}%"></i>` : ""}
+          </div>
+          <div class="comp-legend num">
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-blue)"></i>Mới ${fmtTokens(t.weekInputTokens)} · ${Math.round(pWeekIn)}%</span>
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-cyan)"></i>Cache ${fmtTokens(t.weekCacheReadTokens)} · ${Math.round(pWeekCa)}%</span>
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-purple)"></i>Out ${fmtTokens(t.weekOutputTokens)} · ${Math.round(pWeekOut)}%</span>
+          </div>
+        </div>
+      `
+      : "";
+
   return `
     <div class="model-strip">
       <div class="model-chip">
@@ -692,22 +780,24 @@ function renderSharedTelemetryBlocks(
     </div>
 
     <div class="kpi-strip">
-      <div class="kpi-cell">
+      <div class="kpi-cell kpi-cell--green">
         <span class="kpi-cell__label">Cửa sổ 5 Giờ</span>
         <span class="kpi-cell__val">${fmtTokens(fiveHTotal)}</span>
         <span class="kpi-cell__sub">${t.fiveHourTurns} turns · ${fmtUsd(t.fiveHourCostUsd || 0)}</span>
       </div>
-      <div class="kpi-cell">
+      <div class="kpi-cell kpi-cell--blue">
         <span class="kpi-cell__label">Cửa sổ 7 Ngày</span>
         <span class="kpi-cell__val">${fmtTokens(weekTotal)}</span>
         <span class="kpi-cell__sub">${t.weekTurns} turns · ${fmtUsd(t.weekCostUsd || 0)}</span>
       </div>
-      <div class="kpi-cell">
+      <div class="kpi-cell kpi-cell--cyan">
         <span class="kpi-cell__label">Cache Hit</span>
         <span class="kpi-cell__val">${t.cacheHitPct.toFixed(1)}%</span>
         <span class="kpi-cell__sub">Tiết kiệm ${fmtUsd(t.weekCacheSavedUsd || 0)}</span>
       </div>
     </div>
+
+    ${compositionHtml}
 
     <section class="section-block">
       <h2 class="section-block__title">Phân bổ theo model (7 ngày)</h2>
@@ -1139,73 +1229,226 @@ function renderSettingsPanel(): string {
   `;
 }
 
-function renderAnalyticsChartSvg(r: SessionAnalyticsReport): string {
-  const steps = r.steps;
+interface EnrichedSessionStep extends SessionStepPoint {
+  cumCost: number;
+  avgSoFar: number;
+}
+
+function buildAnalyticsStepSeries(r: SessionAnalyticsReport): EnrichedSessionStep[] {
+  let runCost = 0;
+  return r.steps.map((s, idx) => {
+    runCost += Number(s.totalCost || 0);
+    return {
+      ...s,
+      cumCost: runCost,
+      avgSoFar: runCost / (idx + 1),
+    };
+  });
+}
+
+function renderStepCostChartSvg(steps: EnrichedSessionStep[], highlightStep: number | null): string {
   if (!steps.length) {
-    return `<p class="quota-note">Chưa có bước sử dụng token để vẽ biểu đồ.</p>`;
+    return `<p class="quota-note">Chưa có dữ liệu chi phí từng bước.</p>`;
   }
-  const w = 480;
-  const h = 136;
-  const padL = 6;
-  const padR = 6;
-  const padT = 10;
-  const padB = 18;
-  const innerW = w - padL - padR;
-  const innerH = h - padT - padB;
-  const maxCost = Math.max(...steps.map((s) => s.totalCost), 0.0001);
-  const maxCtx = Math.max(...steps.map((s) => s.totalInputTokens), r.ctxCrit || 200_000, 1);
-  const stepW = innerW / steps.length;
-  const barW = Math.max(2, Math.min(18, stepW * 0.72));
+  const w = 320;
+  const h = 156;
+  const padL = 48;
+  const padR = 10;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxStep = Math.max(...steps.map((s) => Number(s.totalCost || 0)), 0.0001);
+  const maxCum = Math.max(Number(steps[steps.length - 1]?.cumCost || 0), 0.0001);
 
-  const bars = steps
-    .map((s, idx) => {
-      const x = padL + idx * stepW + (stepW - barW) / 2;
-      const hIn = (s.inputCost / maxCost) * innerH;
-      const hCache = (s.cacheCost / maxCost) * innerH;
-      const hOut = (s.outputCost / maxCost) * innerH;
-      const yOut = padT + innerH - hOut;
-      const yCache = yOut - hCache;
-      const yIn = yCache - hIn;
-      const tip = `Step #${s.stepIndex} (${s.model}): ${fmtUsd(s.totalCost)} · Ctx ${fmtTokens(s.totalInputTokens)} · Cache ${s.cacheHitPct.toFixed(0)}%`;
-      return `
-        <g>
-          <title>${esc(tip)}</title>
-          <rect x="${x.toFixed(1)}" y="${yIn.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hIn).toFixed(1)}" fill="var(--quota-gem-7d)" rx="1" />
-          <rect x="${x.toFixed(1)}" y="${yCache.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hCache).toFixed(1)}" fill="var(--color-ok)" />
-          <rect x="${x.toFixed(1)}" y="${yOut.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0.5, hOut).toFixed(1)}" fill="var(--quota-cld-5h)" rx="1" />
-        </g>
-      `;
-    })
-    .join("");
+  const parts: string[] = [];
+  for (let i = 0; i <= 4; i++) {
+    const r = i / 4;
+    const y = padT + plotH - r * plotH;
+    parts.push(
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="var(--color-rule)" stroke-dasharray="3,3" />`
+    );
+    parts.push(
+      `<text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">${esc(fmtUsd(maxStep * r))}</text>`
+    );
+  }
 
-  const polyPoints = steps
-    .map((s, idx) => {
-      const cx = padL + idx * stepW + stepW / 2;
-      const cy = padT + innerH - (s.totalInputTokens / maxCtx) * innerH;
-      return `${cx.toFixed(1)},${cy.toFixed(1)}`;
-    })
-    .join(" ");
+  const n = steps.length;
+  const slotW = plotW / Math.max(n, 1);
+  const barW = Math.max(3, Math.min(20, slotW * 0.62));
+  const lblStep = Math.max(1, Math.ceil(n / 5));
+  const cumPts: string[] = [];
+  const avgPts: string[] = [];
+  let lastAvgPt: { x: number; y: number } | null = null;
 
-  const firstStep = steps[0]?.stepIndex ?? 0;
-  const lastStep = steps[steps.length - 1]?.stepIndex ?? 0;
+  steps.forEach((s, idx) => {
+    const cx = padL + idx * slotW + slotW / 2;
+    let curY = padT + plotH;
+    const segs: [number, string][] = [
+      [Number(s.inputCost || 0), "var(--chart-blue)"],
+      [Number(s.cacheCost || 0), "var(--chart-cyan)"],
+      [Number(s.outputCost || 0), "var(--chart-purple)"],
+    ];
+    let hasBar = false;
+    segs.forEach(([val, col]) => {
+      if (val <= 0) return;
+      hasBar = true;
+      const barH = Math.max(1.2, (val / maxStep) * plotH);
+      curY -= barH;
+      parts.push(
+        `<rect x="${(cx - barW / 2).toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" fill="${col}" rx="1.2" />`
+      );
+    });
+    if (highlightStep === s.stepIndex && hasBar) {
+      const totH = padT + plotH - curY;
+      parts.push(
+        `<rect x="${(cx - barW / 2 - 1.5).toFixed(1)}" y="${(curY - 1.5).toFixed(1)}" width="${(barW + 3).toFixed(1)}" height="${(totH + 3).toFixed(1)}" rx="2.5" fill="none" stroke="var(--color-ink)" stroke-width="1.4" />`
+      );
+    }
+    if (maxStep > 0 && Number(s.totalCost || 0) >= maxStep - 1e-12) {
+      parts.push(
+        `<circle cx="${cx.toFixed(1)}" cy="${Math.max(padT + 3, curY - 5).toFixed(1)}" r="3.2" fill="var(--chart-rose)" />`
+      );
+    }
+    const cyCum = padT + plotH - (Number(s.cumCost || 0) / maxCum) * plotH;
+    cumPts.push(`${cx.toFixed(1)},${cyCum.toFixed(1)}`);
 
-  return `
-    <div class="analytics-chart-wrap">
-      <svg class="analytics-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ chi phí từng step và tăng trưởng context">
-        <line x1="${padL}" y1="${padT + innerH}" x2="${w - padR}" y2="${padT + innerH}" stroke="var(--color-rule)" stroke-width="1" />
-        ${bars}
-        <polyline fill="none" stroke="var(--color-ink-2)" stroke-width="1.6" stroke-dasharray="3 2" points="${polyPoints}" />
-        <text x="${padL}" y="${h - 4}" fill="var(--color-muted)" font-size="9" font-family="var(--font-mono)">#${firstStep}</text>
-        <text x="${w - padR}" y="${h - 4}" fill="var(--color-muted)" font-size="9" font-family="var(--font-mono)" text-anchor="end">#${lastStep} · Max Ctx ${fmtTokens(maxCtx)}</text>
-      </svg>
-      <div class="analytics-legend">
-        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--quota-gem-7d)"></span>New Input</span>
-        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--color-ok)"></span>Cache</span>
-        <span class="analytics-legend__item"><span class="analytics-legend__swatch" style="background: var(--quota-cld-5h)"></span>Output</span>
-        <span class="analytics-legend__item">— Ngữ cảnh (Ctx)</span>
-      </div>
-    </div>
-  `;
+    const cyAvg = padT + plotH - Math.min(1, Number(s.avgSoFar || 0) / maxStep) * plotH;
+    avgPts.push(`${cx.toFixed(1)},${cyAvg.toFixed(1)}`);
+    if (s.avgSoFar > 0) lastAvgPt = { x: cx, y: cyAvg };
+
+    if (idx === 0 || idx === n - 1 || (idx % lblStep === 0 && n - 1 - idx >= Math.ceil(lblStep * 0.6))) {
+      parts.push(
+        `<text x="${cx.toFixed(1)}" y="${h - 5}" text-anchor="middle" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">#${s.stepIndex}</text>`
+      );
+    }
+    parts.push(
+      `<rect class="chart-hit" data-step="${s.stepIndex}" x="${(padL + idx * slotW).toFixed(1)}" y="${padT}" width="${Math.max(4, slotW).toFixed(1)}" height="${plotH}" fill="transparent" style="cursor: pointer" />`
+    );
+  });
+
+  if (cumPts.length > 1) {
+    parts.push(
+      `<polyline fill="none" stroke="var(--chart-green)" stroke-width="2" stroke-dasharray="4,2" stroke-linejoin="round" points="${cumPts.join(" ")}" pointer-events="none" />`
+    );
+  }
+  if (avgPts.length > 1 && lastAvgPt) {
+    parts.push(
+      `<polyline fill="none" stroke="var(--chart-amber)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${avgPts.join(" ")}" pointer-events="none" />`
+    );
+  }
+  const avgEnd = lastAvgPt as { x: number; y: number } | null;
+  if (avgEnd) {
+    parts.push(
+      `<circle cx="${avgEnd.x.toFixed(1)}" cy="${avgEnd.y.toFixed(1)}" r="3.1" fill="var(--chart-amber)" stroke="var(--color-paper)" stroke-width="1.1" pointer-events="none" />`
+    );
+  }
+
+  return `<svg class="analytics-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ chi phí từng bước">${parts.join("")}</svg>`;
+}
+
+function renderStepContextChartSvg(
+  steps: EnrichedSessionStep[],
+  ctxCrit: number,
+  highlightStep: number | null
+): string {
+  if (!steps.length) {
+    return `<p class="quota-note">Chưa có dữ liệu ngữ cảnh từng bước.</p>`;
+  }
+  const w = 320;
+  const h = 156;
+  const padL = 46;
+  const padR = 10;
+  const padT = 14;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const totals = steps.map(
+    (s) => Number(s.cachedTokens || 0) + Number(s.uncachedInputTokens || 0) + Number(s.outputTokens || 0)
+  );
+  const maxV = Math.max(...totals, 1);
+  const crit = Number(ctxCrit || 200_000);
+  const warn = Math.round(crit * 0.75);
+
+  const parts: string[] = [];
+  for (let i = 0; i <= 4; i++) {
+    const r = i / 4;
+    const y = padT + plotH - r * plotH;
+    parts.push(
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="var(--color-rule)" stroke-dasharray="3,3" />`
+    );
+    parts.push(
+      `<text x="${padL - 5}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">${esc(fmtTokens(maxV * r))}</text>`
+    );
+  }
+
+  if (maxV >= warn * 0.7) {
+    const thresholds: [number, string, string][] = [
+      [warn, "var(--chart-amber)", fmtTokens(warn)],
+      [crit, "var(--chart-rose)", fmtTokens(crit)],
+    ];
+    thresholds.forEach(([lvl, col, lbl]) => {
+      if (lvl <= maxV * 1.05) {
+        const y = padT + plotH - Math.min(1, lvl / maxV) * plotH;
+        parts.push(
+          `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="${col}" stroke-width="1.3" stroke-dasharray="4,3" opacity="0.9" />`
+        );
+        parts.push(
+          `<text x="${w - padR - 2}" y="${(y - 3).toFixed(1)}" text-anchor="end" fill="${col}" font-size="9" font-family="var(--font-mono)" font-weight="700">${esc(lbl)}</text>`
+        );
+      }
+    });
+  }
+
+  const n = steps.length;
+  const slotW = plotW / Math.max(n, 1);
+  const barW = Math.max(3, Math.min(20, slotW * 0.62));
+  const lblStep = Math.max(1, Math.ceil(n / 5));
+
+  steps.forEach((s, idx) => {
+    const cx = padL + idx * slotW + slotW / 2;
+    let curY = padT + plotH;
+    const segs: [number, string][] = [
+      [Number(s.cachedTokens || 0), "var(--chart-cyan)"],
+      [Number(s.uncachedInputTokens || 0), "var(--chart-blue)"],
+      [Number(s.outputTokens || 0), "var(--chart-purple)"],
+    ];
+    let hasBar = false;
+    segs.forEach(([val, col]) => {
+      if (val <= 0) return;
+      hasBar = true;
+      const barH = Math.max(1.2, (val / maxV) * plotH);
+      curY -= barH;
+      parts.push(
+        `<rect x="${(cx - barW / 2).toFixed(1)}" y="${curY.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" fill="${col}" rx="1.2" />`
+      );
+    });
+    if (highlightStep === s.stepIndex && hasBar) {
+      const totH = padT + plotH - curY;
+      parts.push(
+        `<rect x="${(cx - barW / 2 - 1.5).toFixed(1)}" y="${(curY - 1.5).toFixed(1)}" width="${(barW + 3).toFixed(1)}" height="${(totH + 3).toFixed(1)}" rx="2.5" fill="none" stroke="var(--color-ink)" stroke-width="1.4" />`
+      );
+    }
+    if (idx === 0 || idx === n - 1 || (idx % lblStep === 0 && n - 1 - idx >= Math.ceil(lblStep * 0.6))) {
+      parts.push(
+        `<text x="${cx.toFixed(1)}" y="${h - 5}" text-anchor="middle" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">#${s.stepIndex}</text>`
+      );
+    }
+    parts.push(
+      `<rect class="chart-hit" data-step="${s.stepIndex}" x="${(padL + idx * slotW).toFixed(1)}" y="${padT}" width="${Math.max(4, slotW).toFixed(1)}" height="${plotH}" fill="transparent" style="cursor: pointer" />`
+    );
+  });
+
+  return `<svg class="analytics-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ tăng trưởng ngữ cảnh theo bước">${parts.join("")}</svg>`;
+}
+
+function fmtDurShort(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}p ${rem}s`;
+  return `${Math.floor(m / 60)}g ${m % 60}p`;
 }
 
 function buildAnalyticsCsv(r: SessionAnalyticsReport): string {
@@ -1241,80 +1484,299 @@ function renderModalContent(): string {
     }
     const r = analyticsReport;
     const o = r.optimum;
-    const modelRows = r.models
-      .map(
-        (m) => `
-          <tr>
-            <td>${esc(m.displayName || m.model)}</td>
-            <td class="num">${m.steps}</td>
-            <td class="num">${fmtTokens(m.inputTokens + m.outputTokens)}</td>
-            <td class="num">${fmtUsd(m.cost)}</td>
-          </tr>
+    const ct = r.costTrend;
+    const stepsSeries = buildAnalyticsStepSeries(r);
+    const scoreColor = getOptimumColorVar(o.state);
+    const ringRadius = 24;
+    const ringCirc = 2 * Math.PI * ringRadius;
+    const ringDash = ringCirc * (1 - Math.max(0, Math.min(100, o.score)) / 100);
+
+    const reasonParts = String(o.reason || "")
+      .replace(/\.$/, "")
+      .split("; ")
+      .filter(Boolean);
+    const reasonLead = reasonParts[0] ? `${reasonParts[0]}.` : o.label;
+    const reasonRest = reasonParts.slice(1);
+    const reasonDetailsHtml =
+      reasonRest.length > 0
+        ? `<details class="opt-more"${analyticsHeroOpen ? " open" : ""}><summary>Chi tiết chẩn đoán</summary><div class="opt-hero__reason">${reasonRest.map(esc).join("<br>")}</div></details>`
+        : "";
+
+    const totalCostSafe = Math.max(r.totalCost, 1e-9);
+    const pInCost = (r.inputCost / totalCostSafe) * 100;
+    const pCacheCost = (r.cacheCost / totalCostSafe) * 100;
+    const pOutCost = (r.outputCost / totalCostSafe) * 100;
+
+    const ctxPct = Math.max(0, Math.min(100, o.ctxPct || 0));
+    const ctxBarCol =
+      ctxPct >= 90 ? "var(--chart-rose)" : ctxPct >= 75 ? "var(--chart-amber)" : "var(--chart-blue)";
+
+    const tColor =
+      ct.trendState === "up_fast"
+        ? "var(--chart-rose)"
+        : ct.trendState === "up"
+          ? "var(--chart-amber)"
+          : ct.trendState === "down"
+            ? "var(--chart-green)"
+            : "var(--color-muted)";
+    const tArrow =
+      ct.trendState === "up_fast"
+        ? "↑"
+        : ct.trendState === "up"
+          ? "↗"
+          : ct.trendState === "down"
+            ? "↘"
+            : "→";
+    const slSign = ct.slopePerStep >= 0 ? "+" : "-";
+    const pctSign = ct.halfChangePct >= 0 ? "+" : "";
+    const trendHtml =
+      stepsSeries.length > 0
+        ? `
+          <details class="trend-fold"${analyticsTrendOpen ? " open" : ""}>
+            <summary style="color: ${tColor}">${tArrow} ${esc(ct.trendLabel)} <strong>${pctSign}${ct.halfChangePct}%</strong> · TB ${esc(fmtUsd(ct.meanCost))}/bước · ${esc(ct.volatilityLabel)}</summary>
+            <div class="trend-grid">
+              <div class="trend-cell trend-cell--main" style="--tc: ${tColor}">
+                <div class="trend-cell__lbl"><span>Xu hướng</span><span class="trend-pill">${pctSign}${ct.halfChangePct}%</span></div>
+                <div class="trend-cell__val">${tArrow} ${esc(ct.trendLabel)}</div>
+                <div class="trend-cell__sub">${esc(ct.volatilityLabel)} · CV ${ct.cvPct}%</div>
+              </div>
+              <div class="trend-cell" style="--tc: var(--chart-blue)">
+                <div class="trend-cell__lbl"><span>Tốc độ / bước</span></div>
+                <div class="trend-cell__val">${slSign}${esc(fmtUsd(Math.abs(ct.slopePerStep)))}</div>
+                <div class="trend-cell__sub">${slSign}${esc(fmtVnd(Math.abs(ct.slopePerStep) * 10, r.usdToVnd))}/10b</div>
+              </div>
+              <div class="trend-cell" style="--tc: var(--chart-purple)">
+                <div class="trend-cell__lbl"><span>Biên độ bước</span></div>
+                <div class="trend-cell__val">${esc(fmtUsd(ct.minCost))}–${esc(fmtUsd(ct.maxCost))}</div>
+                <div class="trend-cell__sub">TB ${esc(fmtUsd(ct.meanCost))}/bước</div>
+              </div>
+              <div class="trend-cell" style="--tc: var(--chart-amber)">
+                <div class="trend-cell__lbl"><span>Nửa đầu → sau</span></div>
+                <div class="trend-cell__val">${esc(fmtUsd(ct.firstHalfAvg))} → ${esc(fmtUsd(ct.secondHalfAvg))}</div>
+                <div class="trend-cell__sub">Chi phí/lượt ${esc(fmtUsd(r.costPerTurn))}</div>
+              </div>
+            </div>
+          </details>
         `
-      )
-      .join("");
-    const toolPills =
-      r.tools.length > 0
-        ? r.tools
-            .slice(0, 10)
-            .map((tl) => `<span class="pill">${esc(tl.name)} ×${tl.count}</span>`)
-            .join("")
-        : `<span class="quota-note">Không có tool call.</span>`;
+        : "";
 
-    return `
-      <div class="modal__head">
-        <h2 class="modal__title">${esc(r.title)}</h2>
-        <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
-      </div>
-      <div class="modal__body">
-        <div class="policy-banner policy-banner--${esc(o.state)}">
-          <div class="row-between">
-            <span class="setting-row__label">Optimum Score: <strong>${o.score}/100</strong> · ${esc(o.label)}</span>
-            <span class="optimum-badge optimum-badge--${esc(o.state)}">${esc(r.primaryModel)}</span>
-          </div>
-          <span class="setting-row__hint">${esc(o.reason)}</span>
-        </div>
-
-        <div class="kpi-strip">
-          <div class="kpi-cell">
-            <span class="kpi-cell__label">Chi phí ước tính</span>
-            <span class="kpi-cell__val">${fmtUsd(r.totalCost)}</span>
-            <span class="kpi-cell__sub">${esc(fmtVnd(r.totalCost, r.usdToVnd))}</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-cell__label">Tiết kiệm Cache</span>
-            <span class="kpi-cell__val">${fmtUsd(r.cacheSaved)}</span>
-            <span class="kpi-cell__sub">Hit ${r.cacheHitPct.toFixed(1)}%</span>
-          </div>
-          <div class="kpi-cell">
-            <span class="kpi-cell__label">Ngữ cảnh hiện tại</span>
-            <span class="kpi-cell__val">${fmtTokens(r.currentContext)}</span>
-            <span class="kpi-cell__sub">/ ${fmtTokens(r.ctxCrit)} (${o.ctxPct.toFixed(0)}%)</span>
-          </div>
-        </div>
-
-        ${renderAnalyticsChartSvg(r)}
-
-        <span class="setting-row__hint">Xu hướng chi phí: <strong>${esc(r.costTrend.trendLabel)}</strong> — ${esc(r.costTrend.summary)}</span>
-
+    let subTabHtml = "";
+    if (analyticsSubTab === "steps") {
+      const reversedSteps = [...stepsSeries].reverse();
+      const maxCostStep = Math.max(0.0001, ...stepsSeries.map((s) => Number(s.totalCost || 0)));
+      subTabHtml =
+        reversedSteps.length > 0
+          ? `<div class="step-list">${reversedSteps
+              .map((s) => {
+                const isOpen = analyticsExpandedStep === s.stepIndex;
+                const isHl = analyticsHighlightStep === s.stepIndex;
+                const isLost = s.totalInputTokens > 20_000 && s.cacheHitPct < 30;
+                const deltaStr = s.deltaContext >= 0 ? `+${fmtTokens(s.deltaContext)}` : fmtTokens(s.deltaContext);
+                const cacheCls = isLost
+                  ? "step-chip--cache-lost"
+                  : s.cacheHitPct < 75
+                    ? "step-chip--cache-warn"
+                    : "step-chip--cache";
+                const totTok = Math.max(1, s.uncachedInputTokens + s.cachedTokens + s.outputTokens);
+                const wBar = Math.max(8, Math.min(100, (s.totalCost / maxCostStep) * 100));
+                const bIn = (s.uncachedInputTokens / totTok) * 100;
+                const bCa = (s.cachedTokens / totTok) * 100;
+                const bOut = (s.outputTokens / totTok) * 100;
+                const toolCounts = s.tools.reduce<Record<string, number>>((acc, name) => {
+                  acc[name] = (acc[name] || 0) + 1;
+                  return acc;
+                }, {});
+                const toolTags = Object.entries(toolCounts)
+                  .slice(0, 6)
+                  .map(
+                    ([name, count]) =>
+                      `<span class="pill">${esc(name.replace(/^mcp_[^_]+_[^_]+_/, ""))}${count > 1 ? ` ×${count}` : ""}</span>`
+                  )
+                  .join("");
+                const detailHtml = isOpen
+                  ? `
+                    <div class="step-detail">
+                      <div>Hóa đơn bước #${s.stepIndex} (${esc(s.model)})</div>
+                      <div class="step-bill-grid">
+                        <div>Input mới<br><strong>${fmtTokens(s.uncachedInputTokens)}</strong> (${fmtUsd(s.inputCost)})</div>
+                        <div>Cache đọc<br><strong>${fmtTokens(s.cachedTokens)}</strong> (${fmtUsd(s.cacheCost)})</div>
+                        <div>Output<br><strong>${fmtTokens(s.outputTokens)}</strong> (${fmtUsd(s.outputCost)})</div>
+                      </div>
+                      <div style="margin-top: 0.35rem">
+                        Lũy kế: <strong>${fmtUsd(s.cumCost)}</strong> (${esc(fmtVnd(s.cumCost, r.usdToVnd))}) · Tiết kiệm cache: <strong style="color: var(--chart-green)">+${fmtUsd(s.cacheSaved)}</strong>
+                      </div>
+                    </div>
+                  `
+                  : "";
+                return `
+                  <div class="step-row${isHl ? " step-row--hl" : ""}${isLost ? " step-row--lost" : ""}" data-step="${s.stepIndex}">
+                    <div class="step-row__top">
+                      <span class="step-row__id">#${s.stepIndex} · ${esc(s.model)}</span>
+                      <span class="step-row__cost">${fmtUsd(s.totalCost)} <span style="color: var(--color-muted); font-weight: 500">Σ ${fmtUsd(s.cumCost)}</span></span>
+                    </div>
+                    <div class="step-chips">
+                      <span class="step-chip step-chip--in">In ${fmtTokens(s.uncachedInputTokens)}</span>
+                      <span class="step-chip ${cacheCls}">${isLost ? "Mất cache · " : "Cache "}${fmtTokens(s.cachedTokens)} · ${s.cacheHitPct.toFixed(0)}%</span>
+                      <span class="step-chip step-chip--out">Out ${fmtTokens(s.outputTokens)}</span>
+                    </div>
+                    <div class="tokbar">
+                      <div class="tokbar__track" style="width: ${wBar.toFixed(1)}%">
+                        ${bIn > 0.2 ? `<i class="tokbar__in" style="width: ${bIn.toFixed(1)}%"></i>` : ""}
+                        ${bCa > 0.2 ? `<i class="tokbar__cache" style="width: ${bCa.toFixed(1)}%"></i>` : ""}
+                        ${bOut > 0.2 ? `<i class="tokbar__out" style="width: ${bOut.toFixed(1)}%"></i>` : ""}
+                      </div>
+                    </div>
+                    <div class="step-row__meta">
+                      <span>Ngữ cảnh ${fmtTokens(s.totalInputTokens)} (${deltaStr})</span>
+                      ${toolTags}
+                    </div>
+                    ${detailHtml}
+                  </div>
+                `;
+              })
+              .join("")}</div>`
+          : `<p class="quota-note">Chưa có bước gọi model nào có token usage.</p>`;
+    } else {
+      const modelRows = r.models
+        .map(
+          (m) => `
+            <tr>
+              <td>${esc(m.displayName || m.model)}</td>
+              <td class="num">${m.steps}</td>
+              <td class="num">${fmtTokens(m.inputTokens + m.outputTokens)}</td>
+              <td class="num">${fmtTokens(m.cachedTokens)}</td>
+              <td class="num">${fmtUsd(m.cost)}</td>
+            </tr>
+          `
+        )
+        .join("");
+      const toolPills =
+        r.tools.length > 0
+          ? r.tools.slice(0, 14).map((tl) => `<span class="pill">${esc(tl.name)} ×${tl.count}</span>`).join("")
+          : `<span class="quota-note">Không có tool call.</span>`;
+      subTabHtml = `
         <section class="section-block">
           <h3 class="section-block__title">Models (${r.models.length})</h3>
           <table class="spec-table">
-            <thead><tr><th>Model</th><th class="num">Steps</th><th class="num">Tokens</th><th class="num">USD</th></tr></thead>
+            <thead><tr><th>Model</th><th class="num">Steps</th><th class="num">Tokens</th><th class="num">Cache</th><th class="num">USD</th></tr></thead>
             <tbody>${modelRows}</tbody>
           </table>
         </section>
-
         <section class="section-block">
           <h3 class="section-block__title">Tools (${r.toolCalls} calls · ${r.userTurns} turns · ${r.errorCount} errs)</h3>
           <div class="tool-pill-list">${toolPills}</div>
         </section>
+      `;
+    }
+
+    return `
+      <div class="modal__head">
+        <div style="min-width: 0; flex: 1">
+          <h2 class="modal__title">${esc(r.title)}</h2>
+          <div class="analytics-meta-row">
+            <span class="pill pill--active">${esc(r.primaryModel)}</span>
+            <span class="pill">${esc(r.sessionId.slice(0, 8))}</span>
+            <span>${r.userTurns} lượt · ${r.tokenSteps} bước · ${r.toolCalls} tool${r.durationSeconds ? ` · ${fmtDurShort(r.durationSeconds)}` : ""}</span>
+          </div>
+        </div>
+        <div class="row-actions row-actions--tight">
+          <button type="button" class="btn" id="analytics-export-csv-btn">${icon("download")} CSV</button>
+          <button type="button" class="icon-btn" id="modal-close-btn" aria-label="Đóng">${icon("x")}</button>
+        </div>
+      </div>
+      <div class="modal__body">
+        <div class="opt-hero" style="--hero-c: ${scoreColor}">
+          <div class="ring-wrap">
+            <svg width="58" height="58" viewBox="0 0 58 58" aria-hidden="true">
+              <circle cx="29" cy="29" r="${ringRadius}" fill="none" stroke="var(--color-rule)" stroke-width="5.5" />
+              <circle cx="29" cy="29" r="${ringRadius}" fill="none" stroke="${scoreColor}" stroke-width="5.5"
+                stroke-dasharray="${ringCirc.toFixed(1)}" stroke-dashoffset="${ringDash.toFixed(1)}" stroke-linecap="round" />
+            </svg>
+            <div class="ring-val" style="color: ${scoreColor}">${o.score}</div>
+          </div>
+          <div>
+            <div class="opt-hero__top">
+              <span class="optimum-badge optimum-badge--${esc(o.state)}">${esc(o.label)}</span>
+              <span class="setting-row__hint">Biên ${esc(fmtUsd(o.marginalCost))}/bước · TB ${esc(fmtUsd(o.meanCost))}/bước</span>
+            </div>
+            <div class="opt-hero__reason">${esc(reasonLead)}</div>
+            ${reasonDetailsHtml}
+          </div>
+        </div>
+
+        <div class="analytics-kpilist">
+          <div class="analytics-krow">
+            <span class="analytics-krow__label">Chi phí</span>
+            <strong class="analytics-krow__val" style="color: var(--chart-green)">${fmtUsd(r.totalCost)}</strong>
+            <span class="analytics-krow__sub">≈ ${esc(fmtVnd(r.totalCost, r.usdToVnd))} · <strong style="color: var(--chart-green)">+${fmtUsd(r.cacheSaved)} cache</strong></span>
+          </div>
+          <div class="comp-track" style="height: 7px">
+            ${pInCost > 0.2 ? `<i class="comp-seg comp-seg--in" style="width: ${pInCost.toFixed(1)}%"></i>` : ""}
+            ${pCacheCost > 0.2 ? `<i class="comp-seg comp-seg--cache" style="width: ${pCacheCost.toFixed(1)}%"></i>` : ""}
+            ${pOutCost > 0.2 ? `<i class="comp-seg comp-seg--out" style="width: ${pOutCost.toFixed(1)}%"></i>` : ""}
+          </div>
+          <div class="comp-legend num" style="margin-bottom: 0.2rem">
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-blue)"></i>Mới ${fmtUsd(r.inputCost)} · ${Math.round(pInCost)}%</span>
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-cyan)"></i>Cache ${fmtUsd(r.cacheCost)} · ${Math.round(pCacheCost)}%</span>
+            <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-purple)"></i>Out ${fmtUsd(r.outputCost)} · ${Math.round(pOutCost)}%</span>
+          </div>
+          <div class="analytics-krow">
+            <span class="analytics-krow__label">Ngữ cảnh</span>
+            <strong class="analytics-krow__val" style="color: var(--chart-blue)">${fmtTokens(r.currentContext)}</strong>
+            <span class="analytics-krow__sub">${o.ctxPct.toFixed(1)}% / ${fmtTokens(r.ctxCrit)}${r.peakContext > r.currentContext ? ` · đỉnh ${fmtTokens(r.peakContext)}` : ""}</span>
+          </div>
+          <div class="ctx-mini" style="margin: 0 0 0.2rem">
+            <i class="ctx-mini__fill" style="width: ${ctxPct.toFixed(1)}%; background-color: ${ctxBarCol}"></i>
+          </div>
+          <div class="analytics-krow">
+            <span class="analytics-krow__label">Token</span>
+            <strong class="analytics-krow__val">${fmtTokens(r.totalTokens)}</strong>
+            <span class="analytics-krow__sub">Cache <strong style="color: var(--chart-cyan)">${r.cacheHitPct.toFixed(1)}%</strong> · Ra ${fmtTokens(r.outputTokens)} · ${fmtUsd(ct.meanCost)}/bước</span>
+          </div>
+        </div>
+
+        <div class="analytics-charts-grid">
+          <div class="analytics-box">
+            <div class="analytics-box__hdr">
+              <span class="analytics-box__title">${icon("chartBar")} Chi phí từng bước</span>
+              <div class="comp-legend num">
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-blue)"></i>Mới</span>
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-cyan)"></i>Cache</span>
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-purple)"></i>Out</span>
+              </div>
+            </div>
+            ${renderStepCostChartSvg(stepsSeries, analyticsHighlightStep)}
+            <div class="analytics-chart-note">Đường xanh đứt: chi phí lũy kế · Đường vàng: trung bình/bước · Di chuột hoặc bấm cột để soi step.</div>
+            ${trendHtml}
+          </div>
+
+          <div class="analytics-box">
+            <div class="analytics-box__hdr">
+              <span class="analytics-box__title">${icon("chartBar")} Tăng trưởng Ngữ cảnh</span>
+              <div class="comp-legend num">
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-cyan)"></i>Cached</span>
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-blue)"></i>Mới</span>
+                <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-purple)"></i>Out</span>
+              </div>
+            </div>
+            ${renderStepContextChartSvg(stepsSeries, r.ctxCrit, analyticsHighlightStep)}
+            <div class="analytics-chart-note">Vạch đứt 150K / 200K cảnh báo khi ngữ cảnh phình to làm chậm &amp; tăng chi phí mỗi lượt.</div>
+          </div>
+        </div>
+
+        <div class="modal-tabs" role="tablist" aria-label="Chi tiết phiên">
+          <button type="button" role="tab" class="modal-tab${analyticsSubTab === "steps" ? " modal-tab--active" : ""}" data-analytics-tab="steps" aria-selected="${analyticsSubTab === "steps"}">Từng bước (${stepsSeries.length})</button>
+          <button type="button" role="tab" class="modal-tab${analyticsSubTab === "models" ? " modal-tab--active" : ""}" data-analytics-tab="models" aria-selected="${analyticsSubTab === "models"}">Model &amp; Tool</button>
+        </div>
+
+        ${subTabHtml}
 
         <div class="row-between">
-          <button type="button" class="btn" id="analytics-export-csv-btn">${icon("download")} Xuất CSV</button>
+          <span class="setting-row__hint">Dữ liệu đọc trực tiếp từ transcript cục bộ.</span>
           <button type="button" class="btn" id="modal-close-secondary">Đóng</button>
         </div>
       </div>
+      <div id="analytics-chart-tooltip" class="analytics-tooltip" aria-hidden="true"></div>
     `;
   }
 
@@ -1690,9 +2152,88 @@ function syncModal() {
     if (dlg.open) dlg.close();
     return;
   }
+  const prevScroll = dlg.open && modalMode === "analytics" ? dlg.scrollTop : 0;
   dlg.classList.toggle("modal--wide", modalMode === "analytics");
   dlg.innerHTML = renderModalContent();
   if (!dlg.open) dlg.showModal();
+  if (prevScroll > 0) dlg.scrollTop = prevScroll;
+
+  if (modalMode === "analytics" && analyticsReport) {
+    const r = analyticsReport;
+    const stepsSeries = buildAnalyticsStepSeries(r);
+    const stepMap = new Map(stepsSeries.map((s) => [s.stepIndex, s]));
+    const maxCostStep = Math.max(...stepsSeries.map((s) => Number(s.totalCost || 0)), 0);
+    const tooltipEl = document.getElementById("analytics-chart-tooltip");
+
+    dlg.querySelectorAll<HTMLButtonElement>("[data-analytics-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextTab = btn.dataset.analyticsTab === "models" ? "models" : "steps";
+        if (nextTab !== analyticsSubTab) {
+          analyticsSubTab = nextTab;
+          syncModal();
+        }
+      });
+    });
+
+    dlg.querySelectorAll<HTMLElement>(".step-row[data-step]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const idx = Number(row.dataset.step);
+        if (!Number.isFinite(idx)) return;
+        analyticsExpandedStep = analyticsExpandedStep === idx ? null : idx;
+        analyticsHighlightStep = analyticsExpandedStep;
+        syncModal();
+      });
+    });
+
+    dlg.querySelector(".trend-fold")?.addEventListener("toggle", (evt) => {
+      analyticsTrendOpen = (evt.currentTarget as HTMLDetailsElement).open;
+    });
+    dlg.querySelector(".opt-more")?.addEventListener("toggle", (evt) => {
+      analyticsHeroOpen = (evt.currentTarget as HTMLDetailsElement).open;
+    });
+
+    dlg.querySelectorAll<SVGRectElement>(".chart-hit[data-step]").forEach((rect) => {
+      rect.addEventListener("mousemove", (evt) => {
+        if (!tooltipEl) return;
+        const idx = Number(rect.dataset.step);
+        const s = stepMap.get(idx);
+        if (!s) return;
+        const isTop = maxCostStep > 0 && Number(s.totalCost || 0) >= maxCostStep - 1e-12;
+        const tools = s.tools.slice(0, 4).map((n) => n.replace(/^mcp_[^_]+_[^_]+_/, ""));
+        tooltipEl.innerHTML = `
+          <div class="analytics-tooltip__head">Bước #${s.stepIndex}${isTop ? " · Đỉnh chi phí" : ""}</div>
+          <div class="analytics-tooltip__model">${esc(s.model)}</div>
+          <div class="analytics-tooltip__row"><span>Chi phí bước:</span><strong style="color: var(--chart-green)">${fmtUsd(s.totalCost)} (${esc(fmtVnd(s.totalCost, r.usdToVnd))})</strong></div>
+          <div class="analytics-tooltip__row" style="color: var(--color-muted)"><span>Mới / Cache / Out:</span><span>${fmtUsd(s.inputCost)} / ${fmtUsd(s.cacheCost)} / ${fmtUsd(s.outputCost)}</span></div>
+          <div class="analytics-tooltip__row"><span>Lũy kế:</span><strong>${fmtUsd(s.cumCost)}</strong></div>
+          <div class="analytics-tooltip__row"><span>TB lũy kế:</span><strong style="color: var(--chart-amber)">${fmtUsd(s.avgSoFar)}/bước</strong></div>
+          <div class="analytics-tooltip__row"><span>Ngữ cảnh / Cache:</span><span>${fmtTokens(s.totalInputTokens)} (${s.cacheHitPct.toFixed(0)}%)</span></div>
+          ${tools.length > 0 ? `<div class="analytics-tooltip__row" style="margin-top: 0.2rem; color: var(--color-muted)"><span>Tools:</span><span>${esc(tools.join(", "))}</span></div>` : ""}
+        `;
+        tooltipEl.style.display = "block";
+        const ttW = tooltipEl.offsetWidth || 220;
+        const ttH = tooltipEl.offsetHeight || 130;
+        const left = Math.min(window.innerWidth - ttW - 10, Math.max(8, evt.clientX + 12));
+        const top = Math.min(window.innerHeight - ttH - 10, Math.max(8, evt.clientY + 12));
+        tooltipEl.style.left = `${left}px`;
+        tooltipEl.style.top = `${top}px`;
+      });
+
+      rect.addEventListener("mouseleave", () => {
+        if (tooltipEl) tooltipEl.style.display = "none";
+      });
+
+      rect.addEventListener("click", () => {
+        const idx = Number(rect.dataset.step);
+        if (!Number.isFinite(idx)) return;
+        analyticsHighlightStep = idx;
+        analyticsExpandedStep = idx;
+        analyticsSubTab = "steps";
+        syncModal();
+        dlg.querySelector(`.step-row[data-step="${idx}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    });
+  }
 
   document.getElementById("analytics-export-csv-btn")?.addEventListener("click", async () => {
     if (!analyticsReport) return;
@@ -2225,6 +2766,9 @@ function bindEvents() {
               analyticsReport = null;
               analyticsError = "";
               analyticsLoading = true;
+              analyticsSubTab = "steps";
+              analyticsHighlightStep = null;
+              analyticsExpandedStep = null;
               modalOpen = true;
               syncModal();
               try {
