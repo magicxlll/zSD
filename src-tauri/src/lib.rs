@@ -47,7 +47,10 @@ use crate::orca::{
     send_to_orca_terminal_in_env, send_to_orca_terminal_separate_in_env, OrcaTabAuthSession,
 };
 use crate::ota::{check_latest_ota, download_and_launch_ota};
-use crate::statusline::{is_orca_statusline_active, set_orca_statusline, write_statusline_cache};
+use crate::statusline::{
+    is_orca_statusline_active, set_orca_statusline, sync_and_migrate_statusline_if_active,
+    write_statusline_cache,
+};
 use crate::telemetry::TelemetryScanner;
 
 struct ActiveSignInProcess {
@@ -131,6 +134,7 @@ fn load_settings() -> AppSettings {
         .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
         .unwrap_or_default();
     let mut dirty = false;
+    sync_and_migrate_statusline_if_active();
     settings.orca_statusline_enabled = is_orca_statusline_active();
     if settings.remote_host_name.trim().is_empty() || settings.remote_host_name.trim() == "Mac M4" {
         settings.remote_host_name = "Host".to_string();

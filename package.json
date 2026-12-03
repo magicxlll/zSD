@@ -1,6 +1,6 @@
 {
   "name": "zsd",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "zSD — Lightweight cross-platform multi-account quota and token monitor for Google Antigravity CLI, Claude Code, and ORCA",
   "private": true,
   "type": "module",

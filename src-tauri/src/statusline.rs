@@ -18,6 +18,22 @@ const cfgDir = process.platform === 'win32'
     ? path.join(os.homedir(), 'Library', 'Application Support', 'zSD')
     : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'zSD');
 
+function fmtReset(iso, fallback) {
+  if (iso) {
+    const ms = Date.parse(iso) - Date.now();
+    if (!Number.isNaN(ms)) {
+      if (ms <= 0) return 'now';
+      const minsTotal = Math.floor(ms / 60000);
+      const hours = Math.floor(minsTotal / 60);
+      const mins = minsTotal % 60;
+      if (hours >= 24) return `${Math.floor(hours / 24)}d${hours % 24}h`;
+      if (hours > 0) return `${hours}h${mins}m`;
+      return `${mins}m`;
+    }
+  }
+  return fallback || '';
+}
+
 const cacheFile = path.join(cfgDir, 'statusline-cache.json');
 try {
   const raw = fs.readFileSync(cacheFile, 'utf8');
@@ -25,13 +41,18 @@ try {
   const label = data.activeLabel || data.activeEmail || 'agy';
   const pools = Array.isArray(data.pools) ? data.pools : [];
   const summary = pools.map(p => `${p.tag} ${p.pct}%`).join(' · ');
-  const reset = data.nextReset ? ` ↻ ${data.nextReset}` : '';
+  const resetTxt = fmtReset(data.nextResetIso, data.nextReset);
+  const reset = resetTxt ? ` ↻ ${resetTxt}` : '';
   const line = summary ? `> ${label} | ${summary}${reset}` : `> ${label}`;
   process.stdout.write(line);
 } catch {
   // Silent fallback when zSD cache has not been written yet
 }
 "#;
+
+pub fn is_zsd_or_legacy_statusline_cmd(cmd: &str) -> bool {
+    cmd.contains(STATUSLINE_MARKER) || cmd.contains(LEGACY_STATUSLINE_MARKER)
+}
 
 pub fn statusline_script_path() -> Result<PathBuf, String> {
     Ok(app_data_dir()?.join(STATUSLINE_MARKER))
@@ -49,6 +70,7 @@ pub fn write_statusline_cache(state: &DashboardState) {
 
     let mut pools = Vec::new();
     let mut next_reset: Option<String> = None;
+    let mut next_reset_iso: Option<String> = None;
 
     if let Some(acc) = active {
         if let Some(q) = &acc.last_quota {
@@ -68,6 +90,7 @@ pub fn write_statusline_cache(state: &DashboardState) {
                     }));
                     if next_reset.is_none() {
                         if let Some(rt) = &b.reset_time {
+                            next_reset_iso = Some(rt.clone());
                             next_reset = format_short_reset(rt);
                         }
                     }
@@ -81,11 +104,17 @@ pub fn write_statusline_cache(state: &DashboardState) {
         "activeEmail": active.map(|a| a.email.as_str()).unwrap_or(""),
         "pools": pools,
         "nextReset": next_reset,
+        "nextResetIso": next_reset_iso,
         "updatedAt": state.last_sync_ms
     });
 
     if let Ok(bytes) = serde_json::to_vec(&payload) {
-        let _ = fs::write(dir.join("statusline-cache.json"), bytes);
+        let _ = fs::write(dir.join("statusline-cache.json"), &bytes);
+        if let Some(legacy_dir) = dir.parent().map(|p| p.join("agy-meter")) {
+            if legacy_dir.is_dir() {
+                let _ = fs::write(legacy_dir.join("statusline-cache.json"), &bytes);
+            }
+        }
     }
 }
 
@@ -135,10 +164,7 @@ pub fn set_orca_statusline(enabled: bool) -> Result<(), String> {
         .to_string();
 
     if enabled {
-        if !existing_cmd.is_empty()
-            && !existing_cmd.contains(STATUSLINE_MARKER)
-            && !existing_cmd.contains(LEGACY_STATUSLINE_MARKER)
-        {
+        if !existing_cmd.is_empty() && !is_zsd_or_legacy_statusline_cmd(&existing_cmd) {
             return Err("agy settings.json đã có statusLine của bên thứ 3; giữ nguyên để tránh ghi đè.".to_string());
         }
         let path_str = script_path.to_string_lossy().replace('\\', "/");
@@ -150,7 +176,7 @@ pub fn set_orca_statusline(enabled: bool) -> Result<(), String> {
                 "command": cmd
             }),
         );
-    } else if existing_cmd.contains(STATUSLINE_MARKER) || existing_cmd.contains(LEGACY_STATUSLINE_MARKER) {
+    } else if is_zsd_or_legacy_statusline_cmd(&existing_cmd) {
         obj.remove("statusLine");
     }
 
@@ -160,19 +186,42 @@ pub fn set_orca_statusline(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn is_orca_statusline_active() -> bool {
-    let Ok(settings_path) = gemini_cli_dir().map(|d| d.join("settings.json")) else {
-        return false;
-    };
-    let Ok(raw) = fs::read_to_string(settings_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return false;
-    };
+fn read_configured_statusline_command() -> Option<String> {
+    let settings_path = gemini_cli_dir().ok()?.join("settings.json");
+    let raw = fs::read_to_string(settings_path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     val.get("statusLine")
         .and_then(|s| s.get("command"))
         .and_then(|c| c.as_str())
-        .map(|c| c.contains(STATUSLINE_MARKER) || c.contains(LEGACY_STATUSLINE_MARKER))
+        .map(|s| s.to_string())
+}
+
+pub fn sync_and_migrate_statusline_if_active() {
+    if let Some(cmd) = read_configured_statusline_command() {
+        if is_zsd_or_legacy_statusline_cmd(&cmd) {
+            let _ = set_orca_statusline(true);
+        }
+    }
+}
+
+pub fn is_orca_statusline_active() -> bool {
+    read_configured_statusline_command()
+        .map(|c| is_zsd_or_legacy_statusline_cmd(&c))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_zsd_and_legacy_statusline_commands() {
+        assert!(is_zsd_or_legacy_statusline_cmd(
+            "node \"/Users/dev/Library/Application Support/zSD/zsd-statusline.mjs\""
+        ));
+        assert!(is_zsd_or_legacy_statusline_cmd(
+            "node \"C:/Users/dev/AppData/Roaming/agy-meter/agy-meter-statusline.mjs\""
+        ));
+        assert!(!is_zsd_or_legacy_statusline_cmd("starship prompt --statusline"));
+    }
 }
