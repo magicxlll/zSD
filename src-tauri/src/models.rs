@@ -164,6 +164,18 @@ fn default_remote_host_name() -> String {
     "Host".to_string()
 }
 
+fn default_eink_interval() -> u64 {
+    15
+}
+
+fn default_eink_warn_pct() -> u8 {
+    25
+}
+
+fn default_eink_layout() -> String {
+    "portrait_calendar".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -201,6 +213,24 @@ pub struct AppSettings {
     pub remote_host_token: String,
     #[serde(default)]
     pub remote_orca_env: String,
+    #[serde(default)]
+    pub eink_enabled: bool,
+    #[serde(default)]
+    pub eink_device_id: String,
+    #[serde(default)]
+    pub eink_device_name: String,
+    #[serde(default = "default_eink_interval")]
+    pub eink_auto_sync_minutes: u64,
+    #[serde(default = "default_eink_warn_pct")]
+    pub eink_warn_pct: u8,
+    #[serde(default)]
+    pub eink_flip_180: bool,
+    #[serde(default)]
+    pub eink_use_flash_slot: bool,
+    #[serde(default)]
+    pub eink_footer_text: String,
+    #[serde(default = "default_eink_layout")]
+    pub eink_layout: String, // "portrait_calendar" | "landscape_dashboard"
 }
 
 impl Default for AppSettings {
@@ -226,6 +256,15 @@ impl Default for AppSettings {
             remote_host_url: String::new(),
             remote_host_token: String::new(),
             remote_orca_env: String::new(),
+            eink_enabled: false,
+            eink_device_id: String::new(),
+            eink_device_name: String::new(),
+            eink_auto_sync_minutes: 15,
+            eink_warn_pct: 25,
+            eink_flip_180: false,
+            eink_use_flash_slot: false,
+            eink_footer_text: String::new(),
+            eink_layout: "portrait_calendar".to_string(),
         }
     }
 }
@@ -330,6 +369,39 @@ pub struct OtaUpdateInfo {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EinkDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub rssi: Option<i16>,
+    pub device_kind: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EinkSyncStatus {
+    pub busy: bool,
+    pub last_push_ms: i64,
+    pub last_device_name: Option<String>,
+    pub last_fw: Option<String>,
+    pub last_mtu: Option<u16>,
+    pub last_batt_mv: Option<u16>,
+    pub last_temp_c: Option<i16>,
+    pub last_duration_ms: Option<u64>,
+    pub last_signature: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EinkPreviewPayload {
+    pub width: usize,
+    pub height: usize,
+    pub signature: String,
+    pub pixels_b64: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardState {
@@ -347,6 +419,7 @@ pub struct DashboardState {
     pub remote_host: RemoteHostSnapshot,
     pub mcp_status: McpIntegrationStatus,
     pub ota_info: OtaUpdateInfo,
+    pub eink_status: EinkSyncStatus,
     pub app_version: String,
     pub refreshing: bool,
     pub last_sync_ms: i64,

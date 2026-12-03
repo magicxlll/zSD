@@ -14,6 +14,8 @@ import type {
   AccountColorId,
   AccountSummary,
   DashboardState,
+  EinkDeviceInfo,
+  EinkPreviewPayload,
   OrcaSearchHit,
   OrcaTabAuthSession,
   QuotaBucket,
@@ -89,6 +91,59 @@ let analyticsHighlightStep: number | null = null;
 let analyticsExpandedStep: number | null = null;
 let analyticsTrendOpen = false;
 let analyticsHeroOpen = false;
+let einkScanBusy = false;
+let einkClockBusy = false;
+let einkFoundDevices: EinkDeviceInfo[] = [];
+let einkPreview: EinkPreviewPayload | null = null;
+
+function paintEinkPreviewCanvas(payload: EinkPreviewPayload | null) {
+  const cvs = document.getElementById("eink-preview-canvas") as HTMLCanvasElement | null;
+  if (!cvs || !payload) return;
+  cvs.width = payload.width;
+  cvs.height = payload.height;
+  cvs.classList.toggle("eink-canvas--portrait", payload.height > payload.width);
+  const ctx = cvs.getContext("2d");
+  if (!ctx) return;
+  try {
+    const bin = atob(payload.pixelsB64);
+    const imgData = ctx.createImageData(payload.width, payload.height);
+    const out = imgData.data;
+    const len = Math.min(bin.length, payload.width * payload.height);
+    for (let i = 0; i < len; i++) {
+      const code = bin.charCodeAt(i);
+      const off = i * 4;
+      if (code === 1) {
+        // E-Ink Black
+        out[off] = 21;
+        out[off + 1] = 21;
+        out[off + 2] = 21;
+      } else if (code === 2) {
+        // E-Ink Red
+        out[off] = 200;
+        out[off + 1] = 40;
+        out[off + 2] = 32;
+      } else {
+        // E-Ink Paper White
+        out[off] = 246;
+        out[off + 1] = 244;
+        out[off + 2] = 236;
+      }
+      out[off + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+  } catch {
+    // Ignore preview decode errors
+  }
+}
+
+async function refreshEinkPreview() {
+  try {
+    einkPreview = await invoke<EinkPreviewPayload>("eink_preview_cmd");
+    paintEinkPreviewCanvas(einkPreview);
+  } catch {
+    // Ignore preview invoke failure
+  }
+}
 
 function isAuthQuotaError(quota: QuotaSnapshot | null | undefined): boolean {
   if (!quota || quota.status !== "error") return false;
@@ -1058,6 +1113,47 @@ function renderSettingsPanel(): string {
     ),
   ].join("");
 
+  const es = state.einkStatus;
+  const hasEinkTarget = Boolean(s.einkDeviceId.trim() || s.einkDeviceName.trim());
+  const selectedDevLabel = s.einkDeviceName || s.einkDeviceId || "Chưa chọn thiết bị";
+  const envTelemetry =
+    es.lastBattMv != null && es.lastBattMv > 0
+      ? ` · Pin ${(es.lastBattMv / 1000).toFixed(1)}v${es.lastTempC != null ? ` · ${es.lastTempC}°C` : ""}`
+      : es.lastTempC != null
+        ? ` · ${es.lastTempC}°C`
+        : "";
+  const einkLastLine = es.busy
+    ? "Đang gửi dữ liệu BLE tới DIY-2_13C…"
+    : es.lastError
+      ? `Lỗi BLE: ${es.lastError}`
+      : es.lastPushMs > 0
+        ? `Đã đẩy lúc ${fmtAge(es.lastPushMs)}${es.lastFw ? ` · FW ${es.lastFw}` : ""}${es.lastMtu ? ` · MTU ${es.lastMtu}` : ""}${envTelemetry}${es.lastDurationMs ? ` · ${(es.lastDurationMs / 1000).toFixed(1)}s` : ""}`
+        : "Sẵn sàng · Kết nối trực tiếp qua Bluetooth LE (không cần elink-config).";
+  const isPortraitLayout = s.einkLayout !== "landscape_dashboard";
+
+  const einkDeviceRows =
+    einkFoundDevices.length > 0
+      ? `<div class="eink-device-list">${einkFoundDevices
+          .map((d) => {
+            const isSel =
+              (s.einkDeviceId && d.id === s.einkDeviceId) ||
+              (s.einkDeviceName && d.name === s.einkDeviceName);
+            const rssiTxt = d.rssi != null ? ` · ${d.rssi} dBm` : "";
+            return `
+              <div class="eink-device-row${isSel ? " eink-device-row--selected" : ""}">
+                <div class="setting-row__info">
+                  <span class="setting-row__label">${esc(d.name)}</span>
+                  <span class="setting-row__hint">${esc(d.deviceKind)}${esc(rssiTxt)}</span>
+                </div>
+                <button type="button" class="btn ${isSel ? "btn--active" : ""}" data-action="eink-select-device" data-id="${esc(d.id)}" data-name="${esc(d.name)}">
+                  ${isSel ? "Đang chọn" : "Chọn"}
+                </button>
+              </div>
+            `;
+          })
+          .join("")}</div>`
+      : "";
+
   const otaStatusText = ota.error
     ? ota.error
     : ota.updateAvailable
@@ -1198,6 +1294,104 @@ function renderSettingsPanel(): string {
         </div>
         <div class="settings-group">
           ${accountRows || `<div class="settings-item"><span class="setting-row__hint">Chưa có tài khoản đã lưu.</span></div>`}
+        </div>
+      </section>
+
+      <section class="section-block" id="settings-eink-section">
+        <div class="row-between">
+          <h2 class="section-block__title">${icon("bluetooth")} Màn hình E-Ink Bluetooth (DIY-2_13C · 252×120)</h2>
+          <button type="button" class="btn" data-action="open-external-url" data-url="https://elink-config.github.io/" title="Mở elink-config để nâng cấp FW v0.9 (OTA)">elink-config OTA</button>
+        </div>
+        <div class="settings-group">
+          <div class="settings-item settings-item--stack">
+            <div class="row-between">
+              <span class="setting-row__label">${icon("einkDisplay")} Xem trước hiển thị (3 màu Đen / Trắng / Đỏ)</span>
+              <button type="button" class="btn" data-action="eink-refresh-preview">${icon("refresh")} Cập nhật ảnh</button>
+            </div>
+            <div class="eink-preview-frame">
+              <canvas id="eink-preview-canvas" class="eink-canvas${isPortraitLayout ? " eink-canvas--portrait" : ""}" width="${isPortraitLayout ? 120 : 252}" height="${isPortraitLayout ? 252 : 120}" aria-label="Xem trước màn hình E-Ink DIY-2_13C"></canvas>
+            </div>
+            <span class="setting-row__hint${es.lastError ? " quota-note--error" : ""}">${esc(einkLastLine)}</span>
+          </div>
+
+          <div class="settings-item">
+            <label class="setting-row__label" for="eink-layout-select">Kiểu hiển thị E-Ink</label>
+            <select class="select-input" id="eink-layout-select">
+              <option value="portrait_calendar" ${isPortraitLayout ? "selected" : ""}>Dọc: Lịch tháng + AI (120×252 · Khuyên dùng)</option>
+              <option value="landscape_dashboard" ${!isPortraitLayout ? "selected" : ""}>Ngang: Bảng 3 cột AI (252×120)</option>
+            </select>
+          </div>
+
+          <div class="settings-item settings-item--stack">
+            <div class="row-between">
+              <div class="setting-row__info">
+                <span class="setting-row__label">Thiết bị: <strong>${esc(selectedDevLabel)}</strong></span>
+                <span class="setting-row__hint">Tương thích chuẩn BLE DIY-2_13C (FW v0.8 / v0.9)</span>
+              </div>
+              <button type="button" class="btn" data-action="eink-scan" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
+                ${icon("bluetooth")} ${einkScanBusy ? "Đang quét…" : "Quét DIY-2_13C"}
+              </button>
+            </div>
+            ${einkDeviceRows}
+            <div class="row-actions row-actions--tight">
+              <button type="button" class="btn btn--primary" data-action="eink-push-now" ${es.busy || !hasEinkTarget ? "disabled" : ""} ${es.busy ? 'data-state="loading"' : ""}>
+                ${icon("einkDisplay")} ${es.busy ? "Đang đẩy ảnh…" : "Đẩy ngay lên E-Ink"}
+              </button>
+              <button type="button" class="btn" data-action="eink-sync-clock" ${einkClockBusy || es.busy || !hasEinkTarget ? "disabled" : ""}>
+                ${einkClockBusy ? "Đang đồng bộ…" : isPortraitLayout ? "Về lịch gốc (Mode 16)" : "Về đồng hồ"}
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <span class="setting-row__label">Tự động đẩy khi quota / usage thay đổi</span>
+              <span class="setting-row__hint">Chỉ đẩy khi số liệu đổi thật sự để tiết kiệm pin CR2450/Li-ion</span>
+            </div>
+            ${renderSwitch("toggle-eink-enabled", s.einkEnabled, "Tự động đồng bộ E-Ink")}
+          </div>
+
+          <div class="settings-item">
+            <label class="setting-row__label" for="eink-interval-select">Chu kỳ kiểm tra đẩy E-Ink</label>
+            <select class="select-input" id="eink-interval-select">
+              <option value="0" ${s.einkAutoSyncMinutes === 0 ? "selected" : ""}>Chỉ đẩy thủ công</option>
+              <option value="10" ${s.einkAutoSyncMinutes === 10 ? "selected" : ""}>10 phút (giống AJS)</option>
+              <option value="15" ${s.einkAutoSyncMinutes === 15 ? "selected" : ""}>15 phút (Khuyên dùng)</option>
+              <option value="30" ${s.einkAutoSyncMinutes === 30 ? "selected" : ""}>30 phút</option>
+              <option value="60" ${s.einkAutoSyncMinutes === 60 ? "selected" : ""}>60 phút</option>
+            </select>
+          </div>
+
+          <div class="settings-item">
+            <label class="setting-row__label" for="eink-warn-select">Báo ĐỎ trên E-Ink khi còn ≤</label>
+            <select class="select-input" id="eink-warn-select">
+              <option value="15" ${s.einkWarnPct === 15 ? "selected" : ""}>15%</option>
+              <option value="20" ${s.einkWarnPct === 20 ? "selected" : ""}>20%</option>
+              <option value="25" ${s.einkWarnPct === 25 ? "selected" : ""}>25% (Khuyên dùng)</option>
+              <option value="35" ${s.einkWarnPct === 35 ? "selected" : ""}>35%</option>
+            </select>
+          </div>
+
+          <div class="settings-item">
+            <span class="setting-row__label">Xoay ngược màn hình 180°</span>
+            ${renderSwitch("toggle-eink-flip", s.einkFlip180, "Xoay ngược E-Ink 180 độ")}
+          </div>
+
+          <div class="settings-item">
+            <div class="setting-row__info">
+              <span class="setting-row__label">Lưu vào khe ảnh Flash (chỉ FW ≥ 1.5)</span>
+              <span class="setting-row__hint">Tắt (mặc định) cho DIY-2_13C v0.8/v0.9 để tránh mòn flash</span>
+            </div>
+            ${renderSwitch("toggle-eink-slot", s.einkUseFlashSlot, "Lưu khe ảnh Flash")}
+          </div>
+
+          <div class="settings-item settings-item--stack">
+            <label class="field__label" for="eink-footer-input">Chữ chân trang E-Ink (tùy chọn)</label>
+            <div class="search-bar">
+              <input type="text" id="eink-footer-input" class="text-input" maxlength="26" value="${esc(s.einkFooterText)}" placeholder="Ví dụ: MEOMEO WORKSTATION (bỏ trống để hiện model)" />
+              <button type="button" class="btn" id="eink-footer-save-btn">Lưu</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -2065,6 +2259,7 @@ function render() {
   const otaBadge = state.otaInfo.updateAvailable
     ? ` · Update ${state.otaInfo.latestVersion || ""}`
     : "";
+  const hasEinkQuick = s.einkEnabled && Boolean(s.einkDeviceId.trim() || s.einkDeviceName.trim());
 
   rootEl.innerHTML = `
     <div class="shell">
@@ -2075,6 +2270,11 @@ function render() {
           <span class="brand__badge">${esc(state.orcaDetected ? "ORCA" : "CLI")}</span>
         </div>
         <div class="topbar__actions">
+          ${
+            hasEinkQuick
+              ? `<button type="button" class="icon-btn" data-action="eink-push-now" ${state.einkStatus.busy ? 'data-state="loading" disabled' : ""} aria-label="Đẩy usage lên màn E-Ink" title="Đẩy usage lên ${esc(s.einkDeviceName || "E-Ink")}">${icon("einkDisplay")}</button>`
+              : ""
+          }
           <button type="button" class="icon-btn ${s.pinned ? "icon-btn--active" : ""}" data-action="toggle-pin" aria-pressed="${s.pinned}" aria-label="Ghim luôn nổi trên desktop" title="Ghim trên desktop">
             ${icon(s.pinned ? "pinned" : "pin")}
           </button>
@@ -2113,6 +2313,13 @@ function render() {
   `;
 
   bindEvents();
+  if (activeTab === "settings") {
+    if (einkPreview) {
+      paintEinkPreviewCanvas(einkPreview);
+    } else {
+      void refreshEinkPreview();
+    }
+  }
   const nextContent = rootEl.querySelector<HTMLElement>(".content");
   if (nextContent) {
     nextContent.scrollTop = tabScrollTop[activeTab] || 0;
@@ -2657,6 +2864,9 @@ function bindEvents() {
       if (next && next !== activeTab) {
         activeTab = next;
         render();
+        if (next === "settings") {
+          void refreshEinkPreview();
+        }
       }
     });
     tabEl.addEventListener("keydown", (e) => {
@@ -2922,6 +3132,80 @@ function bindEvents() {
             showToast("Đã tạo Pairing Token mới", true);
             render();
             break;
+          case "eink-refresh-preview":
+            await refreshEinkPreview();
+            showToast("Đã cập nhật ảnh xem trước E-Ink", true);
+            break;
+          case "eink-scan":
+            einkScanBusy = true;
+            render();
+            try {
+              einkFoundDevices = await invoke<EinkDeviceInfo[]>("eink_scan_devices_cmd");
+              if (einkFoundDevices.length === 0) {
+                showToast("Không thấy thiết bị DIY-2_13C nào — hãy kiểm tra pin và để gần máy.");
+              } else {
+                showToast(`Tìm thấy ${einkFoundDevices.length} màn E-Ink BLE`, true);
+              }
+            } finally {
+              einkScanBusy = false;
+              render();
+            }
+            break;
+          case "eink-select-device":
+            if (el.dataset.id || el.dataset.name) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: {
+                  einkDeviceId: el.dataset.id || "",
+                  einkDeviceName: el.dataset.name || "",
+                  einkEnabled: true,
+                },
+              });
+              showToast(`Đã chọn màn ${el.dataset.name || el.dataset.id}`, true);
+              render();
+            }
+            break;
+          case "eink-push-now":
+            state = await invoke<DashboardState>("eink_push_now_cmd");
+            await refreshEinkPreview();
+            showToast(`Đã đẩy thông số AGY lên ${state.einkStatus.lastDeviceName || "E-Ink"}`, true);
+            render();
+            break;
+          case "eink-sync-clock":
+            einkClockBusy = true;
+            render();
+            try {
+              const msg = await invoke<string>("eink_sync_clock_cmd");
+              showToast(msg, true);
+            } finally {
+              einkClockBusy = false;
+              render();
+            }
+            break;
+          case "toggle-eink-enabled":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { einkEnabled: !state.settings.einkEnabled },
+              });
+              render();
+            }
+            break;
+          case "toggle-eink-flip":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { einkFlip180: !state.settings.einkFlip180 },
+              });
+              await refreshEinkPreview();
+              render();
+            }
+            break;
+          case "toggle-eink-slot":
+            if (state) {
+              state = await invoke<DashboardState>("update_settings", {
+                patch: { einkUseFlashSlot: !state.settings.einkUseFlashSlot },
+              });
+              render();
+            }
+            break;
           case "copy-text":
             if (el.dataset.copy && navigator.clipboard) {
               await navigator.clipboard.writeText(el.dataset.copy);
@@ -3045,6 +3329,58 @@ function bindEvents() {
       state = await invoke<DashboardState>("update_settings", {
         patch: { sessionStepLimit: stepLimit },
       });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  const einkLayoutSelect = document.getElementById("eink-layout-select") as HTMLSelectElement | null;
+  einkLayoutSelect?.addEventListener("change", async () => {
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { einkLayout: einkLayoutSelect.value },
+      });
+      await refreshEinkPreview();
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  const einkIntervalSelect = document.getElementById("eink-interval-select") as HTMLSelectElement | null;
+  einkIntervalSelect?.addEventListener("change", async () => {
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { einkAutoSyncMinutes: Number(einkIntervalSelect.value) },
+      });
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  const einkWarnSelect = document.getElementById("eink-warn-select") as HTMLSelectElement | null;
+  einkWarnSelect?.addEventListener("change", async () => {
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { einkWarnPct: Number(einkWarnSelect.value) },
+      });
+      await refreshEinkPreview();
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  document.getElementById("eink-footer-save-btn")?.addEventListener("click", async () => {
+    const val = (document.getElementById("eink-footer-input") as HTMLInputElement | null)?.value || "";
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { einkFooterText: val },
+      });
+      await refreshEinkPreview();
+      showToast("Đã lưu chữ chân trang E-Ink", true);
       render();
     } catch (err) {
       showToast(String(err));

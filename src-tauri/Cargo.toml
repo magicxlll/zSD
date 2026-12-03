@@ -1,6 +1,6 @@
 [package]
 name = "zsd"
-version = "0.2.1"
+version = "0.2.2"
 description = "zSD — Lightweight multi-account quota and token monitor for Google Antigravity CLI, Claude Code, and ORCA"
 authors = ["vietph"]
 edition = "2021"
@@ -21,6 +21,10 @@ hex = "0.4"
 notify = "6"
 dirs = "5"
 chrono = { version = "0.4", features = ["clock"] }
+btleplug = "0.11"
+uuid = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security_Credentials", "Win32_Foundation"] }

@@ -1,5 +1,7 @@
 mod agy_cli;
 mod credentials;
+mod eink_ble;
+mod eink_renderer;
 mod host_sync;
 mod mcp;
 mod models;
@@ -31,15 +33,17 @@ use crate::credentials::{
     load_vault, now_ms, pick_newly_logged_in_credential, read_file_agy_credential,
     read_native_agy_credential, reorder_vault_accounts, save_vault, write_native_agy_credential,
 };
+use crate::eink_renderer::{render_zsd_eink_frame, EinkRenderedFrame};
 use crate::host_sync::{
     detect_local_ipv4_hints, fetch_remote_host_snapshot, generate_pairing_token,
     spawn_host_server_supervisor, HostServerState,
 };
 use crate::mcp::{check_zsd_mcp_status, install_zsd_mcp_servers};
 use crate::models::{
-    AccountSummary, AppSettings, DashboardState, McpIntegrationStatus, OrcaAccountStatus,
-    OrcaEnvInfo, OrcaLiveAgent, OrcaSearchHit, OtaUpdateInfo, QuotaSnapshot, RemoteHostSnapshot,
-    SignInFlowState, TelemetrySummary, VaultFileData,
+    AccountSummary, AppSettings, DashboardState, EinkDeviceInfo, EinkPreviewPayload,
+    EinkSyncStatus, McpIntegrationStatus, OrcaAccountStatus, OrcaEnvInfo, OrcaLiveAgent,
+    OrcaSearchHit, OtaUpdateInfo, QuotaSnapshot, RemoteHostSnapshot, SignInFlowState,
+    TelemetrySummary, VaultFileData,
 };
 use crate::orca::{
     create_orca_agy_tab_in_env, exit_running_agy_in_orca_terminal, fetch_orca_account_status,
@@ -86,6 +90,8 @@ struct SharedInner {
     sign_in_proc: Option<ActiveSignInProcess>,
     pending_orca_pre_fp: Option<(Option<String>, Option<String>)>,
     rate_limit_backoff: HashMap<String, (i64, u32)>,
+    eink_status: EinkSyncStatus,
+    last_eink_push_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -114,6 +120,15 @@ pub struct AppSettingsPatch {
     pub remote_host_url: Option<String>,
     pub remote_host_token: Option<String>,
     pub remote_orca_env: Option<String>,
+    pub eink_enabled: Option<bool>,
+    pub eink_device_id: Option<String>,
+    pub eink_device_name: Option<String>,
+    pub eink_auto_sync_minutes: Option<u64>,
+    pub eink_warn_pct: Option<u8>,
+    pub eink_flip_180: Option<bool>,
+    pub eink_use_flash_slot: Option<bool>,
+    pub eink_footer_text: Option<String>,
+    pub eink_layout: Option<String>,
 }
 
 fn pin_active_account_first(vault: &mut VaultFileData) {
@@ -307,12 +322,90 @@ fn build_dashboard_state(inner: &SharedInner) -> DashboardState {
         remote_host: inner.remote_host.clone(),
         mcp_status: inner.mcp_status.clone(),
         ota_info: inner.ota_info.clone(),
+        eink_status: inner.eink_status.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         refreshing: inner.refreshing,
         last_sync_ms: inner.last_sync_ms,
     };
     write_statusline_cache(&state);
     state
+}
+
+fn build_active_eink_frame(inner: &SharedInner) -> EinkRenderedFrame {
+    let ds = build_dashboard_state(inner);
+    let active_acc = ds
+        .accounts
+        .iter()
+        .find(|a| a.is_active)
+        .or_else(|| ds.accounts.first());
+    render_zsd_eink_frame(
+        active_acc,
+        &ds.accounts,
+        &ds.telemetry,
+        &ds.settings,
+        inner.eink_status.last_batt_mv,
+    )
+}
+
+async fn execute_eink_push(app: &AppHandle, state: &AppState) -> Result<DashboardState, String> {
+    let (dev_id, dev_name, use_slot, frame) = {
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        if guard.eink_status.busy {
+            return Err("Đang truyền dữ liệu lên màn E-Ink, vui lòng đợi xong.".to_string());
+        }
+        let dev_id = guard.settings.eink_device_id.trim().to_string();
+        let dev_name = guard.settings.eink_device_name.trim().to_string();
+        if dev_id.is_empty() && dev_name.is_empty() {
+            return Err("Chưa chọn thiết bị E-Ink. Vào Cài đặt → Màn hình E-Ink Bluetooth để quét DIY-2_13C.".to_string());
+        }
+        let use_slot = guard.settings.eink_use_flash_slot;
+        let frame = build_active_eink_frame(&guard);
+        guard.eink_status.busy = true;
+        guard.eink_status.last_error = None;
+        (dev_id, dev_name, use_slot, frame)
+    };
+    emit_state(app, state);
+
+    let push_res = eink_ble::push_frame_to_eink(
+        &dev_id,
+        &dev_name,
+        &frame.bw_plane,
+        &frame.red_plane,
+        use_slot,
+    )
+    .await;
+
+    let out_state = {
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        guard.eink_status.busy = false;
+        match &push_res {
+            Ok(receipt) => {
+                guard.eink_status.last_push_ms = now_ms();
+                guard.eink_status.last_device_name = Some(receipt.device_name.clone());
+                if receipt.fw.is_some() {
+                    guard.eink_status.last_fw = receipt.fw.clone();
+                }
+                guard.eink_status.last_mtu = Some(receipt.mtu);
+                if receipt.batt_mv.is_some() {
+                    guard.eink_status.last_batt_mv = receipt.batt_mv;
+                }
+                if receipt.temp_c.is_some() {
+                    guard.eink_status.last_temp_c = receipt.temp_c;
+                }
+                guard.eink_status.last_duration_ms = Some(receipt.duration_ms);
+                guard.eink_status.last_signature = frame.signature;
+                guard.eink_status.last_error = None;
+                guard.last_eink_push_at = Some(Instant::now());
+            }
+            Err(err) => {
+                guard.eink_status.last_error = Some(err.clone());
+            }
+        }
+        build_dashboard_state(&guard)
+    };
+    emit_state(app, state);
+
+    push_res.map(|_| out_state)
 }
 
 fn emit_state(app: &AppHandle, state: &AppState) {
@@ -1131,6 +1224,35 @@ async fn update_settings(
         if let Some(r_env) = patch.remote_orca_env {
             guard.settings.remote_orca_env = r_env.trim().to_string();
         }
+        if let Some(eink_en) = patch.eink_enabled {
+            guard.settings.eink_enabled = eink_en;
+        }
+        if let Some(eink_id) = patch.eink_device_id {
+            guard.settings.eink_device_id = eink_id.trim().to_string();
+        }
+        if let Some(eink_name) = patch.eink_device_name {
+            guard.settings.eink_device_name = eink_name.trim().to_string();
+        }
+        if let Some(eink_mins) = patch.eink_auto_sync_minutes {
+            guard.settings.eink_auto_sync_minutes = if eink_mins == 0 { 0 } else { eink_mins.clamp(10, 120) };
+        }
+        if let Some(eink_warn) = patch.eink_warn_pct {
+            guard.settings.eink_warn_pct = eink_warn.clamp(5, 60);
+        }
+        if let Some(eink_flip) = patch.eink_flip_180 {
+            guard.settings.eink_flip_180 = eink_flip;
+        }
+        if let Some(eink_slot) = patch.eink_use_flash_slot {
+            guard.settings.eink_use_flash_slot = eink_slot;
+        }
+        if let Some(eink_ft) = patch.eink_footer_text {
+            guard.settings.eink_footer_text = eink_ft.trim().chars().take(32).collect();
+        }
+        if let Some(layout) = patch.eink_layout {
+            if matches!(layout.as_str(), "portrait_calendar" | "landscape_dashboard") {
+                guard.settings.eink_layout = layout;
+            }
+        }
 
         guard.host_server.update_config(
             guard.settings.host_server_enabled,
@@ -1843,6 +1965,55 @@ async fn open_auth_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn eink_preview_cmd(state: State<'_, AppState>) -> Result<EinkPreviewPayload, String> {
+    use base64::Engine as _;
+    let frame = {
+        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        build_active_eink_frame(&guard)
+    };
+    Ok(EinkPreviewPayload {
+        width: frame.width,
+        height: frame.height,
+        signature: frame.signature,
+        pixels_b64: base64::engine::general_purpose::STANDARD.encode(&frame.pixels),
+    })
+}
+
+#[tauri::command]
+async fn eink_scan_devices_cmd() -> Result<Vec<EinkDeviceInfo>, String> {
+    eink_ble::scan_eink_devices(4).await
+}
+
+#[tauri::command]
+async fn eink_push_now_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DashboardState, String> {
+    execute_eink_push(&app, &state).await
+}
+
+#[tauri::command]
+async fn eink_sync_clock_cmd(
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let (dev_id, dev_name, mode) = {
+        let guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        let dev_id = guard.settings.eink_device_id.trim().to_string();
+        let dev_name = guard.settings.eink_device_name.trim().to_string();
+        if dev_id.is_empty() && dev_name.is_empty() {
+            return Err("Chưa chọn thiết bị E-Ink để đồng bộ giờ.".to_string());
+        }
+        let mode = if guard.settings.eink_layout == "landscape_dashboard" {
+            1
+        } else {
+            16
+        };
+        (dev_id, dev_name, mode)
+    };
+    eink_ble::sync_clock_mode_eink(&dev_id, &dev_name, mode).await
+}
+
+#[tauri::command]
 async fn hide_window(app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
@@ -1991,6 +2162,45 @@ fn spawn_background_watcher(app: AppHandle, state: AppState) {
                             let _ = run_refresh_sync(&app, &state, "all");
                         }
                     }
+
+                    // Auto-push updated AI usage bitmap to connected DIY-2_13C e-ink display
+                    let should_eink_push = state
+                        .inner
+                        .lock()
+                        .map(|mut g| {
+                            let ok_cfg = g.settings.eink_enabled
+                                && (!g.settings.eink_device_id.is_empty()
+                                    || !g.settings.eink_device_name.is_empty())
+                                && g.settings.eink_auto_sync_minutes >= 10
+                                && !g.eink_status.busy;
+                            if !ok_cfg {
+                                return false;
+                            }
+                            let interval = Duration::from_secs(g.settings.eink_auto_sync_minutes * 60);
+                            let due = g
+                                .last_eink_push_at
+                                .map(|t| t.elapsed() >= interval)
+                                .unwrap_or(true);
+                            if !due {
+                                return false;
+                            }
+                            let frame = build_active_eink_frame(&g);
+                            if frame.signature == g.eink_status.last_signature {
+                                // Skip push when usage signature unchanged to save e-ink battery
+                                g.last_eink_push_at = Some(Instant::now());
+                                return false;
+                            }
+                            g.last_eink_push_at = Some(Instant::now());
+                            true
+                        })
+                        .unwrap_or(false);
+                    if should_eink_push {
+                        let app_eink = app.clone();
+                        let state_eink = state.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = execute_eink_push(&app_eink, &state_eink).await;
+                        });
+                    }
                 }
             }
         }
@@ -2053,6 +2263,8 @@ pub fn run() {
             sign_in_proc: None,
             pending_orca_pre_fp: None,
             rate_limit_backoff: HashMap::new(),
+            eink_status: EinkSyncStatus::default(),
+            last_eink_push_at: None,
         })),
         probe_lock: Arc::new(Mutex::new(())),
     };
@@ -2257,6 +2469,10 @@ pub fn run() {
             open_auth_url,
             submit_google_sign_in_code,
             cancel_google_sign_in,
+            eink_preview_cmd,
+            eink_scan_devices_cmd,
+            eink_push_now_cmd,
+            eink_sync_clock_cmd,
             hide_window,
             quit_app,
         ])

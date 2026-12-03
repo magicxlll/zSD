@@ -213,6 +213,15 @@ export interface AppSettings {
   sessionStepLimit: number;
   syncOrcaOnSwitch: boolean;
   policySafeMode: boolean;
+  einkEnabled: boolean;
+  einkDeviceId: string;
+  einkDeviceName: string;
+  einkAutoSyncMinutes: number;
+  einkWarnPct: number;
+  einkFlip180: boolean;
+  einkUseFlashSlot: boolean;
+  einkFooterText: string;
+  einkLayout: "portrait_calendar" | "landscape_dashboard";
   windowWidth: number | null;
   windowHeight: number | null;
   hostServerEnabled: boolean;
@@ -307,6 +316,33 @@ export interface SignInFlowState {
   message: string | null;
 }
 
+export interface EinkDeviceInfo {
+  id: string;
+  name: string;
+  rssi: number | null;
+  deviceKind: string;
+}
+
+export interface EinkSyncStatus {
+  busy: boolean;
+  lastPushMs: number;
+  lastDeviceName: string | null;
+  lastFw: string | null;
+  lastMtu: number | null;
+  lastBattMv: number | null;
+  lastTempC: number | null;
+  lastDurationMs: number | null;
+  lastSignature: string;
+  lastError: string | null;
+}
+
+export interface EinkPreviewPayload {
+  width: number;
+  height: number;
+  signature: string;
+  pixelsB64: string;
+}
+
 export interface DashboardState {
   accounts: AccountSummary[];
   activeAccountId: string | null;
@@ -322,6 +358,7 @@ export interface DashboardState {
   remoteHost: RemoteHostSnapshot;
   mcpStatus: McpIntegrationStatus;
   otaInfo: OtaUpdateInfo;
+  einkStatus: EinkSyncStatus;
   appVersion: string;
   refreshing: boolean;
   lastSyncMs: number;

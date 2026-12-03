@@ -6,5 +6,9 @@
   <string>com.vietph.zsd</string>
   <key>NSRemovableVolumesUsageDescription</key>
   <string>zSD reads Antigravity CLI, Claude Code, and ORCA configuration and session logs stored in your user folder.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>zSD connects via Bluetooth LE to DIY-2_13C e-ink displays to push your Antigravity CLI quota and usage screen.</string>
+  <key>NSBluetoothPeripheralUsageDescription</key>
+  <string>zSD connects via Bluetooth LE to DIY-2_13C e-ink displays to push your Antigravity CLI quota and usage screen.</string>
 </dict>
 </plist>
