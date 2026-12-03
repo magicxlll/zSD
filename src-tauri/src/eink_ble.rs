@@ -1,13 +1,15 @@
 use crate::eink_renderer::PLANE_BYTES;
-use crate::models::EinkDeviceInfo;
-use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use crate::models::{EinkDeviceInfo, EinkScanResult};
+use btleplug::api::{
+    Central, CentralEvent, CentralState, Manager as _, Peripheral as _, ScanFilter, WriteType,
+};
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use chrono::{Local, Utc};
 use futures::StreamExt;
 use std::sync::atomic::{AtomicI16, AtomicI8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 use uuid::Uuid;
 
 pub const EPD_SERVICE_UUID: Uuid = Uuid::from_u128(0x62750001_d828_918d_fb46_b6c11c675aec);
@@ -31,15 +33,91 @@ pub struct EinkPushReceipt {
 }
 
 pub fn classify_eink_device_name(name: &str) -> Option<&'static str> {
-    if name.starts_with("DIY-2_13C-") {
+    let upper = name.to_ascii_uppercase();
+    if upper.contains("DIY-2_13C") {
         Some("DIY-2_13C (252×120 BWR)")
-    } else if name.starts_with("DIY-2_13N-") {
+    } else if upper.contains("DIY-2_13N") {
         Some("DIY-2_13N")
-    } else if name.starts_with("NRF_EPD_") {
+    } else if upper.contains("DIY-2_13") {
+        Some("DIY-2_13")
+    } else if upper.contains("DIY-2_9") {
+        Some("DIY-2_9")
+    } else if upper.contains("DIY-4_2") {
+        Some("DIY-4_2")
+    } else if upper.contains("DIY-7_") {
+        Some("DIY-7.x")
+    } else if upper.contains("DIY-10_2") {
+        Some("DIY-10_2")
+    } else if upper.contains("NRF_EPD_") {
         Some("EPD-nRF5")
+    } else if upper.contains("DLG-CLOCK-") {
+        Some("DLG-CLOCK")
+    } else if upper.contains("DIY-") {
+        Some("DIY E-Ink")
     } else {
         None
     }
+}
+
+/// Keeps only ASCII hex digits normalized to uppercase for MAC/UUID suffix matching.
+pub fn normalize_hex_id(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Extracts a 4..=12 hex-char hardware suffix from queries like `DIY-2_13C-2ABF` or `AA:BB:2A:BF`.
+pub fn extract_target_hex_suffix(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(last) = q.rsplit(['-', '_']).next() {
+        let trimmed = last.trim();
+        if (4..=12).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(trimmed.to_ascii_uppercase());
+        }
+    }
+    if q.chars()
+        .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '-' | ' '))
+    {
+        let hex = normalize_hex_id(q);
+        if (4..=12).contains(&hex.len()) {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+/// Matches a BLE peripheral against a user target query using ID, local name substring, or MAC suffix.
+pub fn matches_target_query(query: &str, p_id: &str, p_addr: &str, p_name: Option<&str>) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let q_up = q.to_ascii_uppercase();
+    if p_id.eq_ignore_ascii_case(q) {
+        return true;
+    }
+    if p_name
+        .map(|n| n.to_ascii_uppercase().contains(&q_up))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(suffix) = extract_target_hex_suffix(q) {
+        let addr_hex = normalize_hex_id(p_addr);
+        if !addr_hex.is_empty() && addr_hex != "000000000000" && addr_hex.ends_with(&suffix) {
+            return true;
+        }
+        let id_hex = normalize_hex_id(p_id);
+        if id_hex.ends_with(&suffix) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn build_write_img_packet(is_bw: bool, offset: usize, chunk: &[u8]) -> Vec<u8> {
@@ -58,67 +136,287 @@ pub fn build_set_time_payload(unix_secs: i64, tz_offset_hours: i8, mode: u8) -> 
     vec![bytes[0], bytes[1], bytes[2], bytes[3], tz_offset_hours as u8, mode]
 }
 
+static SHARED_ADAPTER: OnceCell<Adapter> = OnceCell::const_new();
+
 async fn get_default_adapter() -> Result<Adapter, String> {
-    let manager = Manager::new().await.map_err(|e| {
-        format!("Không khởi tạo được Bluetooth LE (kiểm tra quyền Bluetooth cho zSD): {e}")
-    })?;
-    let adapters = manager
-        .adapters()
+    SHARED_ADAPTER
+        .get_or_try_init(|| async {
+            let manager = Manager::new().await.map_err(|e| {
+                format!(
+                    "Không khởi tạo được Bluetooth LE (kiểm tra quyền Bluetooth cho zSD): {e}"
+                )
+            })?;
+            let adapters = manager
+                .adapters()
+                .await
+                .map_err(|e| format!("Không đọc được danh sách adapter Bluetooth: {e}"))?;
+            adapters.into_iter().next().ok_or_else(|| {
+                "Không tìm thấy bộ thu phát Bluetooth LE đang bật trên máy.".to_string()
+            })
+        })
         .await
-        .map_err(|e| format!("Không đọc được danh sách adapter Bluetooth: {e}"))?;
-    adapters.into_iter().next().ok_or_else(|| {
-        "Không tìm thấy bộ thu phát Bluetooth LE đang bật trên máy.".to_string()
-    })
+        .cloned()
 }
 
-async fn collect_eink_candidates(adapter: &Adapter) -> Vec<EinkDeviceInfo> {
+async fn ensure_adapter_powered_on(adapter: &Adapter) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        match adapter.adapter_state().await {
+            Ok(CentralState::PoweredOn) => return Ok("PoweredOn".to_string()),
+            Ok(CentralState::PoweredOff) => {
+                return Err("Bluetooth trên máy đang tắt. Hãy bật Bluetooth rồi quét lại.".to_string());
+            }
+            Ok(CentralState::Unknown) | Err(_) => {
+                if Instant::now() >= deadline {
+                    #[cfg(target_os = "macos")]
+                    {
+                        return Err("macOS chưa cấp quyền Bluetooth cho zSD (trạng thái Unknown/Unauthorized). Mở System Settings → Privacy & Security → Bluetooth → bật zSD (nếu vừa cập nhật app, tắt rồi bật lại quyền zSD) rồi mở lại app.".to_string());
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        return Err("Bộ thu phát Bluetooth LE chưa sẵn sàng (trạng thái Unknown). Kiểm tra Bluetooth trong Windows Settings rồi thử lại.".to_string());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+}
+
+fn usable_address_string(peripheral: &Peripheral) -> String {
+    let s = peripheral.address().to_string();
+    if s == "00:00:00:00:00:00" {
+        String::new()
+    } else {
+        s
+    }
+}
+
+async fn inspect_peripheral_props(
+    peripheral: &Peripheral,
+) -> (String, String, Option<String>, Option<i16>, Vec<Uuid>) {
+    let p_id = peripheral.id().to_string();
+    let p_addr = usable_address_string(peripheral);
+    match peripheral.properties().await {
+        Ok(Some(props)) => (
+            p_id,
+            p_addr,
+            props.local_name.clone(),
+            props.rssi,
+            props.services.clone(),
+        ),
+        _ => (p_id, p_addr, None, None, Vec::new()),
+    }
+}
+
+async fn collect_scan_snapshot(
+    adapter: &Adapter,
+    target: Option<&str>,
+    include_all_ble: bool,
+) -> (usize, Vec<EinkDeviceInfo>) {
     let Ok(peripherals) = adapter.peripherals().await else {
-        return Vec::new();
+        return (0, Vec::new());
     };
+    let total_seen = peripherals.len();
     let mut out = Vec::new();
     for p in peripherals {
-        let Ok(Some(props)) = p.properties().await else {
-            continue;
-        };
-        let name = props.local_name.clone().unwrap_or_default();
-        let has_epd_svc = props.services.contains(&EPD_SERVICE_UUID);
+        let (p_id, p_addr, local_name, rssi, services) = inspect_peripheral_props(&p).await;
+        let name = local_name.as_deref().unwrap_or("").trim().to_string();
+        let has_epd_svc = services.contains(&EPD_SERVICE_UUID);
         let kind_opt = classify_eink_device_name(&name);
-        if kind_opt.is_none() && !has_epd_svc {
+        let matched_target = target
+            .map(|q| matches_target_query(q, &p_id, &p_addr, (!name.is_empty()).then_some(name.as_str())))
+            .unwrap_or(false);
+
+        let should_include = matched_target
+            || kind_opt.is_some()
+            || has_epd_svc
+            || (include_all_ble && (!name.is_empty() || !p_addr.is_empty()));
+        if !should_include {
             continue;
         }
-        let device_kind = kind_opt.unwrap_or("EPD BLE").to_string();
-        let display_name = if name.is_empty() {
-            format!("EPD-{}", p.address())
+
+        let addr_or_id = if !p_addr.is_empty() {
+            p_addr.clone()
         } else {
-            name
+            p_id.chars().take(8).collect()
         };
+        let display_name = if !name.is_empty() {
+            name.clone()
+        } else if matched_target {
+            if let Some(q) = target {
+                format!("{q} ({addr_or_id})")
+            } else {
+                format!("EPD-{addr_or_id}")
+            }
+        } else if has_epd_svc {
+            format!("EPD-{addr_or_id}")
+        } else {
+            format!("BLE-{addr_or_id}")
+        };
+
+        let device_kind = if let Some(kind) = kind_opt {
+            kind.to_string()
+        } else if has_epd_svc {
+            "EPD BLE".to_string()
+        } else if matched_target {
+            "Khớp mã mục tiêu".to_string()
+        } else {
+            "BLE khác".to_string()
+        };
+
         out.push(EinkDeviceInfo {
-            id: p.id().to_string(),
+            id: p_id,
             name: display_name,
-            rssi: props.rssi,
+            rssi,
             device_kind,
+            address: p_addr,
+            matched_target,
         });
     }
+
     out.sort_by(|a, b| {
-        let a_213c = a.name.starts_with("DIY-2_13C-");
-        let b_213c = b.name.starts_with("DIY-2_13C-");
-        b_213c
-            .cmp(&a_213c)
+        let a_213c = a.name.to_ascii_uppercase().contains("DIY-2_13C");
+        let b_213c = b.name.to_ascii_uppercase().contains("DIY-2_13C");
+        let a_known = a.device_kind != "BLE khác";
+        let b_known = b.device_kind != "BLE khác";
+        b.matched_target
+            .cmp(&a.matched_target)
+            .then_with(|| b_213c.cmp(&a_213c))
+            .then_with(|| b_known.cmp(&a_known))
             .then_with(|| b.rssi.unwrap_or(-120).cmp(&a.rssi.unwrap_or(-120)))
             .then_with(|| a.name.cmp(&b.name))
     });
-    out
+
+    if include_all_ble && out.len() > 40 {
+        out.truncate(40);
+    }
+    (total_seen, out)
 }
 
-pub async fn scan_eink_devices(timeout_secs: u64) -> Result<Vec<EinkDeviceInfo>, String> {
+type CentralEventStream = std::pin::Pin<Box<dyn futures::Stream<Item = CentralEvent> + Send>>;
+
+async fn wait_for_scan_activity(
+    events: &mut Option<CentralEventStream>,
+    remaining: Duration,
+) -> bool {
+    let slice = remaining.min(Duration::from_millis(300));
+    if slice.is_zero() {
+        return false;
+    }
+    if let Some(stream) = events.as_mut() {
+        match tokio::time::timeout(slice, stream.next()).await {
+            Ok(Some(
+                CentralEvent::DeviceDiscovered(_)
+                | CentralEvent::DeviceUpdated(_)
+                | CentralEvent::ServicesAdvertisement { .. }
+                | CentralEvent::ManufacturerDataAdvertisement { .. }
+                | CentralEvent::ServiceDataAdvertisement { .. },
+            )) => true,
+            Ok(Some(_)) => false,
+            Ok(None) => {
+                *events = None;
+                false
+            }
+            Err(_) => true,
+        }
+    } else {
+        tokio::time::sleep(slice).await;
+        true
+    }
+}
+
+pub async fn scan_eink_devices_targeted(
+    target_query: Option<&str>,
+    include_all_ble: bool,
+    timeout_secs: u64,
+) -> Result<EinkScanResult, String> {
     let adapter = get_default_adapter().await?;
+    let adapter_state = ensure_adapter_powered_on(&adapter).await?;
+    let target = target_query.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut events = adapter.events().await.ok();
     adapter
         .start_scan(ScanFilter::default())
         .await
         .map_err(|e| format!("Không bắt đầu quét Bluetooth LE (kiểm tra quyền Bluetooth): {e}"))?;
-    tokio::time::sleep(Duration::from_secs(timeout_secs.clamp(2, 10))).await;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(3, 15));
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let check_now = wait_for_scan_activity(&mut events, rem).await;
+        if check_now && target.is_some() && !include_all_ble {
+            let (_, snap) = collect_scan_snapshot(&adapter, target, false).await;
+            if snap.iter().any(|d| d.matched_target) {
+                // Brief settle window so SCAN_RSP local_name/RSSI arrives if first matched by MAC suffix
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                break;
+            }
+        }
+    }
+
     let _ = adapter.stop_scan().await;
-    Ok(collect_eink_candidates(&adapter).await)
+    let (total_ble_seen, devices) = collect_scan_snapshot(&adapter, target, include_all_ble).await;
+
+    let diagnostic = if let Some(matched) = devices.iter().find(|d| d.matched_target) {
+        format!(
+            "Đã tìm thấy đích danh '{}' (quét thấy {} thiết bị BLE xung quanh).",
+            matched.name, total_ble_seen
+        )
+    } else if !devices.is_empty() && target.is_none() {
+        format!(
+            "Tìm thấy {} thiết bị (tổng {} thiết bị BLE xung quanh).",
+            devices.len(),
+            total_ble_seen
+        )
+    } else if total_ble_seen == 0 {
+        "Bluetooth đang bật (PoweredOn) nhưng chưa thấy thiết bị BLE nào (0 thiết bị). Kiểm tra lại quyền Bluetooth cho zSD hoặc để màn E-Ink gần máy hơn.".to_string()
+    } else {
+        let label = target.unwrap_or("DIY-2_13C");
+        format!(
+            "Đã quét thấy {total_ble_seen} thiết bị BLE nhưng chưa thấy '{label}'. Nếu trình duyệt (elink-config) đang kết nối thiết bị này, hãy bấm Ngắt kết nối trên trình duyệt trước rồi quét lại, hoặc bật 'Hiện tất cả BLE'."
+        )
+    };
+
+    Ok(EinkScanResult {
+        adapter_state,
+        total_ble_seen,
+        devices,
+        diagnostic,
+    })
+}
+
+async fn find_matching_peripheral(
+    adapter: &Adapter,
+    device_id: &str,
+    device_name: &str,
+) -> Option<(Peripheral, String)> {
+    let list = adapter.peripherals().await.ok()?;
+    for p in list {
+        let (p_id, p_addr, p_name, _, _) = inspect_peripheral_props(&p).await;
+        let hit_id = !device_id.trim().is_empty()
+            && matches_target_query(device_id, &p_id, &p_addr, p_name.as_deref());
+        let hit_name = !device_name.trim().is_empty()
+            && matches_target_query(device_name, &p_id, &p_addr, p_name.as_deref());
+        if hit_id || hit_name {
+            let resolved = p_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if !device_name.trim().is_empty() {
+                        device_name.trim().to_string()
+                    } else if !p_addr.is_empty() {
+                        p_addr.clone()
+                    } else {
+                        p_id.clone()
+                    }
+                });
+            return Some((p, resolved));
+        }
+    }
+    None
 }
 
 async fn find_target_peripheral(
@@ -126,60 +424,34 @@ async fn find_target_peripheral(
     device_id: &str,
     device_name: &str,
 ) -> Result<(Peripheral, String), String> {
-    let matches_target = |p_id: &str, p_name: Option<&str>| -> bool {
-        if !device_id.trim().is_empty() && p_id == device_id.trim() {
-            return true;
-        }
-        if !device_name.trim().is_empty() {
-            if let Some(n) = p_name {
-                return n.eq_ignore_ascii_case(device_name.trim());
-            }
-        }
-        false
-    };
+    let _ = ensure_adapter_powered_on(adapter).await?;
 
-    if let Ok(cached) = adapter.peripherals().await {
-        for p in cached {
-            let p_id = p.id().to_string();
-            let p_name = p
-                .properties()
-                .await
-                .ok()
-                .flatten()
-                .and_then(|pr| pr.local_name);
-            if matches_target(&p_id, p_name.as_deref()) {
-                let resolved_name = p_name.unwrap_or_else(|| device_name.to_string());
-                return Ok((p, resolved_name));
-            }
-        }
+    if let Some(found) = find_matching_peripheral(adapter, device_id, device_name).await {
+        return Ok(found);
     }
 
+    let mut events = adapter.events().await.ok();
     adapter
         .start_scan(ScanFilter::default())
         .await
         .map_err(|e| format!("Không quét được thiết bị Bluetooth LE: {e}"))?;
 
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if let Ok(list) = adapter.peripherals().await {
-            for p in list {
-                let p_id = p.id().to_string();
-                let p_name = p
-                    .properties()
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|pr| pr.local_name);
-                if matches_target(&p_id, p_name.as_deref()) {
-                    let _ = adapter.stop_scan().await;
-                    let resolved_name = p_name.unwrap_or_else(|| device_name.to_string());
-                    return Ok((p, resolved_name));
-                }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let check_now = wait_for_scan_activity(&mut events, rem).await;
+        if check_now {
+            if let Some(found) = find_matching_peripheral(adapter, device_id, device_name).await {
+                let _ = adapter.stop_scan().await;
+                return Ok(found);
             }
         }
-        tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
+    let total_seen = adapter.peripherals().await.map(|v| v.len()).unwrap_or(0);
     let _ = adapter.stop_scan().await;
     let label = if !device_name.trim().is_empty() {
         device_name.trim()
@@ -187,7 +459,7 @@ async fn find_target_peripheral(
         device_id.trim()
     };
     Err(format!(
-        "Không tìm thấy thiết bị E-Ink '{label}' (kiểm tra pin hoặc đưa màn lại gần máy)."
+        "Không tìm thấy thiết bị E-Ink '{label}' (quét thấy {total_seen} thiết bị BLE). Kiểm tra pin, đưa màn lại gần máy, và ngắt kết nối khỏi trình duyệt elink-config nếu đang mở."
     ))
 }
 
@@ -201,7 +473,7 @@ struct NotifyState {
     img_notify: Notify,
 }
 
-fn attach_notify_listener(
+async fn attach_notify_listener(
     peripheral: &Peripheral,
 ) -> Arc<NotifyState> {
     let state = Arc::new(NotifyState {
@@ -214,48 +486,47 @@ fn attach_notify_listener(
         img_notify: Notify::new(),
     });
     let st_clone = state.clone();
-    let p_clone = peripheral.clone();
-    tokio::spawn(async move {
-        let Ok(mut stream) = p_clone.notifications().await else {
-            return;
-        };
-        while let Some(ev) = stream.next().await {
-            if ev.uuid != EPD_CHAR_UUID {
-                continue;
-            }
-            if let Ok(txt) = std::str::from_utf8(&ev.value) {
-                let msg = txt.trim();
-                if let Some(rest) = msg.strip_prefix("mtu=") {
-                    if let Ok(val) = rest.parse::<u16>() {
-                        st_clone.mtu.store(val, Ordering::SeqCst);
-                        st_clone.mtu_notify.notify_waiters();
-                    }
-                } else if let Some(rest) = msg.strip_prefix("fw=") {
-                    if let Ok(mut guard) = st_clone.fw.lock() {
-                        *guard = Some(rest.to_string());
-                    }
-                } else if let Some(rest) = msg.strip_prefix("env=") {
-                    let mut parts = rest.split(',');
-                    if let Some(t_str) = parts.next() {
-                        if let Ok(t_val) = t_str.trim().parse::<i16>() {
-                            st_clone.temp_c.store(t_val, Ordering::SeqCst);
+    let stream_opt = peripheral.notifications().await.ok();
+    if let Some(mut stream) = stream_opt {
+        tokio::spawn(async move {
+            while let Some(ev) = stream.next().await {
+                if ev.uuid != EPD_CHAR_UUID {
+                    continue;
+                }
+                if let Ok(txt) = std::str::from_utf8(&ev.value) {
+                    let msg = txt.trim();
+                    if let Some(rest) = msg.strip_prefix("mtu=") {
+                        if let Ok(val) = rest.parse::<u16>() {
+                            st_clone.mtu.store(val, Ordering::SeqCst);
+                            st_clone.mtu_notify.notify_waiters();
                         }
-                    }
-                    if let Some(mv_str) = parts.next() {
-                        if let Ok(mv_val) = mv_str.trim().parse::<u16>() {
-                            st_clone.batt_mv.store(mv_val, Ordering::SeqCst);
+                    } else if let Some(rest) = msg.strip_prefix("fw=") {
+                        if let Ok(mut guard) = st_clone.fw.lock() {
+                            *guard = Some(rest.to_string());
                         }
+                    } else if let Some(rest) = msg.strip_prefix("env=") {
+                        let mut parts = rest.split(',');
+                        if let Some(t_str) = parts.next() {
+                            if let Ok(t_val) = t_str.trim().parse::<i16>() {
+                                st_clone.temp_c.store(t_val, Ordering::SeqCst);
+                            }
+                        }
+                        if let Some(mv_str) = parts.next() {
+                            if let Ok(mv_val) = mv_str.trim().parse::<u16>() {
+                                st_clone.batt_mv.store(mv_val, Ordering::SeqCst);
+                            }
+                        }
+                    } else if msg == "img=rdy" {
+                        st_clone.img_rdy.store(1, Ordering::SeqCst);
+                        st_clone.img_notify.notify_waiters();
+                    } else if msg.starts_with("img=err") {
+                        st_clone.img_rdy.store(-1, Ordering::SeqCst);
+                        st_clone.img_notify.notify_waiters();
                     }
-                } else if msg == "img=rdy" {
-                    st_clone.img_rdy.store(1, Ordering::SeqCst);
-                    st_clone.img_notify.notify_waiters();
-                } else if msg.starts_with("img=err") {
-                    st_clone.img_rdy.store(-1, Ordering::SeqCst);
-                    st_clone.img_notify.notify_waiters();
                 }
             }
-        }
-    });
+        });
+    }
     state
 }
 
@@ -369,7 +640,7 @@ pub async fn push_frame_to_eink(
             }
         }
 
-        let notify_state = attach_notify_listener(&peripheral);
+        let notify_state = attach_notify_listener(&peripheral).await;
         let _ = peripheral.subscribe(&chr).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
 
@@ -514,6 +785,10 @@ mod tests {
             Some("DIY-2_13C (252×120 BWR)")
         );
         assert_eq!(
+            classify_eink_device_name("DA14585 [DIY-2_13C-2ABF]"),
+            Some("DIY-2_13C (252×120 BWR)")
+        );
+        assert_eq!(
             classify_eink_device_name("DIY-2_13N-1234"),
             Some("DIY-2_13N")
         );
@@ -522,5 +797,61 @@ mod tests {
             Some("EPD-nRF5")
         );
         assert_eq!(classify_eink_device_name("Unknown-BLE"), None);
+    }
+
+    #[test]
+    fn matches_target_by_name_mangled_name_and_mac_suffix() {
+        assert_eq!(
+            extract_target_hex_suffix("DIY-2_13C-2ABF").as_deref(),
+            Some("2ABF")
+        );
+        assert_eq!(
+            extract_target_hex_suffix("aa:bb:2a:bf").as_deref(),
+            Some("AABB2ABF")
+        );
+        assert_eq!(extract_target_hex_suffix("   "), None);
+
+        assert!(matches_target_query(
+            "DIY-2_13C-2ABF",
+            "id-1",
+            "00:00:00:00:00:00",
+            Some("DIY-2_13C-2ABF"),
+        ));
+        assert!(matches_target_query(
+            "diy-2_13c-2abf",
+            "id-1",
+            "00:00:00:00:00:00",
+            Some("DA14585 [DIY-2_13C-2ABF]"),
+        ));
+        assert!(matches_target_query(
+            "DIY-2_13C-2ABF",
+            "id-2",
+            "11:22:33:44:2A:BF",
+            None,
+        ));
+        assert!(matches_target_query(
+            "18BC5A7C2ABF",
+            "id-4",
+            "18:BC:5A:7C:2A:BF",
+            None,
+        ));
+        assert!(matches_target_query(
+            "18:BC:5A:7C:2A:BF",
+            "id-4",
+            "18:BC:5A:7C:2A:BF",
+            None,
+        ));
+        assert!(matches_target_query(
+            "DIY-2_13C-2ABF",
+            "id-4",
+            "18:BC:5A:7C:2A:BF",
+            None,
+        ));
+        assert!(!matches_target_query(
+            "DIY-2_13C-2ABF",
+            "id-3",
+            "11:22:33:44:99:99",
+            Some("Other-Device"),
+        ));
     }
 }

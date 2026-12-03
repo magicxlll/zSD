@@ -40,7 +40,7 @@ use crate::host_sync::{
 };
 use crate::mcp::{check_zsd_mcp_status, install_zsd_mcp_servers};
 use crate::models::{
-    AccountSummary, AppSettings, DashboardState, EinkDeviceInfo, EinkPreviewPayload,
+    AccountSummary, AppSettings, DashboardState, EinkPreviewPayload, EinkScanResult,
     EinkSyncStatus, McpIntegrationStatus, OrcaAccountStatus, OrcaEnvInfo, OrcaLiveAgent,
     OrcaSearchHit, OtaUpdateInfo, QuotaSnapshot, RemoteHostSnapshot, SignInFlowState,
     TelemetrySummary, VaultFileData,
@@ -1980,8 +1980,21 @@ async fn eink_preview_cmd(state: State<'_, AppState>) -> Result<EinkPreviewPaylo
 }
 
 #[tauri::command]
-async fn eink_scan_devices_cmd() -> Result<Vec<EinkDeviceInfo>, String> {
-    eink_ble::scan_eink_devices(4).await
+async fn eink_scan_devices_cmd(
+    target_query: Option<String>,
+    include_all_ble: Option<bool>,
+) -> Result<EinkScanResult, String> {
+    let has_target = target_query
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let timeout = if has_target { 9 } else { 7 };
+    eink_ble::scan_eink_devices_targeted(
+        target_query.as_deref(),
+        include_all_ble.unwrap_or(false),
+        timeout,
+    )
+    .await
 }
 
 #[tauri::command]

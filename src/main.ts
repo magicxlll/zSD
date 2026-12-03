@@ -16,6 +16,7 @@ import type {
   DashboardState,
   EinkDeviceInfo,
   EinkPreviewPayload,
+  EinkScanResult,
   OrcaSearchHit,
   OrcaTabAuthSession,
   QuotaBucket,
@@ -95,6 +96,44 @@ let einkScanBusy = false;
 let einkClockBusy = false;
 let einkFoundDevices: EinkDeviceInfo[] = [];
 let einkPreview: EinkPreviewPayload | null = null;
+let einkTargetQuery = "";
+let einkIncludeAllBle = false;
+let einkScanDiagnostic = "";
+
+async function runEinkScan(targetQuery: string | null, autoSelectMatched: boolean) {
+  einkScanBusy = true;
+  render();
+  try {
+    const res = await invoke<EinkScanResult>("eink_scan_devices_cmd", {
+      targetQuery: targetQuery && targetQuery.trim() ? targetQuery.trim() : null,
+      includeAllBle: einkIncludeAllBle,
+    });
+    einkFoundDevices = res.devices;
+    einkScanDiagnostic = res.diagnostic;
+
+    const matched = autoSelectMatched ? res.devices.find((d) => d.matchedTarget) : undefined;
+    if (matched) {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: {
+          einkDeviceId: matched.id,
+          einkDeviceName: matched.name,
+          einkEnabled: true,
+        },
+      });
+      showToast(`Đã tìm thấy & chọn đích danh ${matched.name}`, true);
+    } else if (res.devices.length === 0) {
+      showToast(res.diagnostic || "Không thấy thiết bị DIY-2_13C nào — kiểm tra pin & ngắt kết nối trên trình duyệt.");
+    } else {
+      showToast(`Tìm thấy ${res.devices.length} thiết bị BLE`, true);
+    }
+  } catch (err) {
+    einkScanDiagnostic = String(err);
+    showToast(String(err));
+  } finally {
+    einkScanBusy = false;
+    render();
+  }
+}
 
 function paintEinkPreviewCanvas(payload: EinkPreviewPayload | null) {
   const cvs = document.getElementById("eink-preview-canvas") as HTMLCanvasElement | null;
@@ -1139,11 +1178,13 @@ function renderSettingsPanel(): string {
               (s.einkDeviceId && d.id === s.einkDeviceId) ||
               (s.einkDeviceName && d.name === s.einkDeviceName);
             const rssiTxt = d.rssi != null ? ` · ${d.rssi} dBm` : "";
+            const addrTxt = d.address ? ` · ${d.address}` : "";
+            const matchTag = d.matchedTarget ? ` <span class="optimum-badge optimum-badge--ok">Đích danh</span>` : "";
             return `
               <div class="eink-device-row${isSel ? " eink-device-row--selected" : ""}">
                 <div class="setting-row__info">
-                  <span class="setting-row__label">${esc(d.name)}</span>
-                  <span class="setting-row__hint">${esc(d.deviceKind)}${esc(rssiTxt)}</span>
+                  <span class="setting-row__label">${esc(d.name)}${matchTag}</span>
+                  <span class="setting-row__hint">${esc(d.deviceKind)}${esc(addrTxt)}${esc(rssiTxt)}</span>
                 </div>
                 <button type="button" class="btn ${isSel ? "btn--active" : ""}" data-action="eink-select-device" data-id="${esc(d.id)}" data-name="${esc(d.name)}">
                   ${isSel ? "Đang chọn" : "Chọn"}
@@ -1153,6 +1194,7 @@ function renderSettingsPanel(): string {
           })
           .join("")}</div>`
       : "";
+  const einkTargetInputVal = einkTargetQuery || s.einkDeviceName || "";
 
   const otaStatusText = ota.error
     ? ota.error
@@ -1326,12 +1368,24 @@ function renderSettingsPanel(): string {
             <div class="row-between">
               <div class="setting-row__info">
                 <span class="setting-row__label">Thiết bị: <strong>${esc(selectedDevLabel)}</strong></span>
-                <span class="setting-row__hint">Tương thích chuẩn BLE DIY-2_13C (FW v0.8 / v0.9)</span>
+                <span class="setting-row__hint">Tương thích chuẩn BLE DIY-2_13C (FW v0.8 / v0.9) · Ngắt elink-config trên web trước khi quét</span>
               </div>
               <button type="button" class="btn" data-action="eink-scan" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
-                ${icon("bluetooth")} ${einkScanBusy ? "Đang quét…" : "Quét DIY-2_13C"}
+                ${icon("bluetooth")} ${einkScanBusy ? "Đang quét…" : "Quét E-Ink"}
               </button>
             </div>
+            <div class="search-bar">
+              <input type="text" id="eink-target-input" class="text-input" maxlength="40" value="${esc(einkTargetInputVal)}" placeholder="Nhập mã thiết bị hoặc MAC, VD: DIY-2_13C-2ABF" />
+              <button type="button" class="btn" data-action="eink-scan-target" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
+                ${icon("bluetooth")} ${einkScanBusy ? "Đang tìm…" : "Tìm đích danh"}
+              </button>
+              <button type="button" class="btn" data-action="eink-save-manual-target" title="Lưu thẳng mã thiết bị để đẩy ngay">Lưu mã</button>
+            </div>
+            <div class="row-between">
+              <span class="setting-row__hint">Hiện tất cả thiết bị BLE xung quanh (chẩn đoán)</span>
+              ${renderSwitch("toggle-eink-show-all-ble", einkIncludeAllBle, "Hiện tất cả BLE xung quanh")}
+            </div>
+            ${einkScanDiagnostic ? `<span class="setting-row__hint">${esc(einkScanDiagnostic)}</span>` : ""}
             ${einkDeviceRows}
             <div class="row-actions row-actions--tight">
               <button type="button" class="btn btn--primary" data-action="eink-push-now" ${es.busy || !hasEinkTarget ? "disabled" : ""} ${es.busy ? 'data-state="loading"' : ""}>
@@ -3136,20 +3190,51 @@ function bindEvents() {
             await refreshEinkPreview();
             showToast("Đã cập nhật ảnh xem trước E-Ink", true);
             break;
-          case "eink-scan":
-            einkScanBusy = true;
-            render();
-            try {
-              einkFoundDevices = await invoke<EinkDeviceInfo[]>("eink_scan_devices_cmd");
-              if (einkFoundDevices.length === 0) {
-                showToast("Không thấy thiết bị DIY-2_13C nào — hãy kiểm tra pin và để gần máy.");
-              } else {
-                showToast(`Tìm thấy ${einkFoundDevices.length} màn E-Ink BLE`, true);
-              }
-            } finally {
-              einkScanBusy = false;
-              render();
+          case "eink-scan": {
+            const q =
+              (document.getElementById("eink-target-input") as HTMLInputElement | null)?.value.trim() ||
+              einkTargetQuery.trim() ||
+              null;
+            await runEinkScan(q, false);
+            break;
+          }
+          case "eink-scan-target": {
+            const q =
+              (document.getElementById("eink-target-input") as HTMLInputElement | null)?.value.trim() ||
+              einkTargetQuery.trim() ||
+              state?.settings.einkDeviceName?.trim() ||
+              "";
+            if (!q) {
+              showToast("Hãy nhập mã thiết bị (VD: DIY-2_13C-2ABF)");
+              break;
             }
+            einkTargetQuery = q;
+            await runEinkScan(q, true);
+            break;
+          }
+          case "eink-save-manual-target": {
+            const val =
+              (document.getElementById("eink-target-input") as HTMLInputElement | null)?.value.trim() ||
+              einkTargetQuery.trim();
+            if (!val) {
+              showToast("Hãy nhập mã thiết bị hoặc MAC (VD: DIY-2_13C-2ABF)");
+              break;
+            }
+            einkTargetQuery = val;
+            state = await invoke<DashboardState>("update_settings", {
+              patch: {
+                einkDeviceId: "",
+                einkDeviceName: val,
+                einkEnabled: true,
+              },
+            });
+            showToast(`Đã lưu mã thiết bị ${val} — bấm Đẩy ngay lên E-Ink để kết nối`, true);
+            render();
+            break;
+          }
+          case "toggle-eink-show-all-ble":
+            einkIncludeAllBle = !einkIncludeAllBle;
+            render();
             break;
           case "eink-select-device":
             if (el.dataset.id || el.dataset.name) {
@@ -3283,6 +3368,11 @@ function bindEvents() {
   const remoteSearchEl = document.getElementById("remote-search-input") as HTMLInputElement | null;
   remoteSearchEl?.addEventListener("input", () => {
     remoteSearchQuery = remoteSearchEl.value;
+  });
+
+  const einkTargetEl = document.getElementById("eink-target-input") as HTMLInputElement | null;
+  einkTargetEl?.addEventListener("input", () => {
+    einkTargetQuery = einkTargetEl.value;
   });
 
   const toneSelect = document.getElementById("tone-select") as HTMLSelectElement | null;

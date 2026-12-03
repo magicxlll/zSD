@@ -321,6 +321,15 @@ export interface EinkDeviceInfo {
   name: string;
   rssi: number | null;
   deviceKind: string;
+  address: string;
+  matchedTarget: boolean;
+}
+
+export interface EinkScanResult {
+  adapterState: string;
+  totalBleSeen: number;
+  devices: EinkDeviceInfo[];
+  diagnostic: string;
 }
 
 export interface EinkSyncStatus {

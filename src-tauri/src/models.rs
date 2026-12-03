@@ -376,6 +376,19 @@ pub struct EinkDeviceInfo {
     pub name: String,
     pub rssi: Option<i16>,
     pub device_kind: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub matched_target: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EinkScanResult {
+    pub adapter_state: String,
+    pub total_ble_seen: usize,
+    pub devices: Vec<EinkDeviceInfo>,
+    pub diagnostic: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
