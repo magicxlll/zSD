@@ -13,10 +13,12 @@ import { icon } from "./icons";
 import type {
   AccountColorId,
   AccountSummary,
+  ContextTimelinePoint,
   DashboardState,
   EinkDeviceInfo,
   EinkPreviewPayload,
   EinkScanResult,
+  OrcaLiveAgent,
   OrcaSearchHit,
   OrcaTabAuthSession,
   QuotaBucket,
@@ -99,6 +101,7 @@ let einkPreview: EinkPreviewPayload | null = null;
 let einkTargetQuery = "";
 let einkIncludeAllBle = false;
 let einkScanDiagnostic = "";
+const dismissedContextAlerts = new Set<string>();
 
 async function runEinkScan(targetQuery: string | null, autoSelectMatched: boolean) {
   einkScanBusy = true;
@@ -634,7 +637,7 @@ function renderCompactQuotaView(accounts: AccountSummary[]): string {
     })
     .join("");
   const gridCls = state?.settings.gridView ? "compact-grid--grid" : "";
-  return `<div class="compact-grid ${gridCls}" data-reorder-container="compact">${renderOrcaBanner()}${rows}</div>`;
+  return `<div class="compact-grid ${gridCls}" data-reorder-container="compact">${renderOrcaBanner()}${renderContextAlertStrip(true)}${rows}</div>`;
 }
 
 function renderEmptyAccounts(): string {
@@ -679,6 +682,254 @@ function renderQuotaPanel(): string {
       <div class="row-between">
         <button type="button" class="btn" data-action="open-add-dialog">${icon("plus")} Thêm tài khoản</button>
         <button type="button" class="btn" data-action="refresh-all" ${state.refreshing ? 'data-state="loading" disabled' : ""}>${icon("refresh")} ${state.refreshing ? "Đang đồng bộ…" : "Đồng bộ tất cả"}</button>
+      </div>
+    </div>
+  `;
+}
+
+function resolveSessionAction(s: SessionStat): string {
+  if (s.recommendedAction) return s.recommendedAction;
+  if (s.optimumState === "new") return "new_session";
+  if (s.optimumState === "near") return "compact";
+  if (s.optimumState === "wait") return "wait";
+  return "continue";
+}
+
+function getSessionActionMeta(action: string): {
+  badgeCls: string;
+  label: string;
+  shortLabel: string;
+  colorVar: string;
+} {
+  if (action === "new_session") {
+    return {
+      badgeCls: "action-pill--new_session",
+      label: "Nên đổi phiên",
+      shortLabel: "Đổi phiên",
+      colorVar: "var(--chart-rose)",
+    };
+  }
+  if (action === "compact") {
+    return {
+      badgeCls: "action-pill--compact",
+      label: "Nên /compact",
+      shortLabel: "/compact",
+      colorVar: "var(--chart-amber)",
+    };
+  }
+  if (action === "wait") {
+    return {
+      badgeCls: "action-pill--wait",
+      label: "Mới bắt đầu",
+      shortLabel: "Mới",
+      colorVar: "var(--color-muted)",
+    };
+  }
+  return {
+    badgeCls: "action-pill--continue",
+    label: "Tối ưu",
+    shortLabel: "Tối ưu",
+    colorVar: "var(--chart-blue)",
+  };
+}
+
+function isRecentlyActiveSession(s: SessionStat): boolean {
+  if (s.isBusy) return true;
+  const ms = Date.parse(s.lastModified || "");
+  return Number.isFinite(ms) && Date.now() - ms <= 6 * 3600 * 1000;
+}
+
+function getAlertableSessions(sessions: SessionStat[]): SessionStat[] {
+  return sessions
+    .filter((s) => {
+      const act = resolveSessionAction(s);
+      return isRecentlyActiveSession(s) && (act === "new_session" || act === "compact");
+    })
+    .sort((a, b) => {
+      const pa = resolveSessionAction(a) === "new_session" ? 0 : 1;
+      const pb = resolveSessionAction(b) === "new_session" ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      if (a.isBusy !== b.isBusy) return a.isBusy ? -1 : 1;
+      return (b.currentContext || 0) - (a.currentContext || 0);
+    });
+}
+
+function agentFamilyMatches(agentName: string, source: string): boolean {
+  const low = agentName.toLowerCase();
+  if (source === "claude-code") {
+    return low.includes("claude");
+  }
+  return low.includes("antigravity") || low.includes("agy") || low.includes("gemini");
+}
+
+function findMatchingOrcaAgent(s: { source: string; workspace?: string }): OrcaLiveAgent | null {
+  if (!state || !s.workspace) return null;
+  const wsLow = s.workspace.trim().toLowerCase();
+  if (!wsLow) return null;
+  const matches = state.orcaLiveAgents.filter((ag) => {
+    if (!ag.terminalHandle || !agentFamilyMatches(ag.agent, s.source)) return false;
+    const repoLow = (ag.repo || "").trim().toLowerCase();
+    const agWsLow = (ag.workspace || "").trim().toLowerCase();
+    return repoLow === wsLow || agWsLow === wsLow;
+  });
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => {
+    if (a.state === "working" && b.state !== "working") return -1;
+    if (b.state === "working" && a.state !== "working") return 1;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
+  return matches[0];
+}
+
+function findMatchingSessionForOrcaAgent(ag: OrcaLiveAgent): SessionStat | null {
+  if (!state) return null;
+  const repoLow = (ag.repo || "").trim().toLowerCase();
+  const wsLow = (ag.workspace || "").trim().toLowerCase();
+  if (!repoLow && !wsLow) return null;
+  const matches = state.telemetry.recentSessions.filter((s) => {
+    if (!agentFamilyMatches(ag.agent, s.source)) return false;
+    const sWs = (s.workspace || "").trim().toLowerCase();
+    return Boolean(sWs) && (sWs === repoLow || sWs === wsLow);
+  });
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => {
+    if (a.isBusy !== b.isBusy) return a.isBusy ? -1 : 1;
+    return (b.lastModified || "").localeCompare(a.lastModified || "");
+  });
+  return matches[0];
+}
+
+function buildHandoffPrompt(title: string, currentCtx = 0, compactions = 0): string {
+  const ctxInfo =
+    currentCtx > 0
+      ? ` (ngữ cảnh trước: ${fmtTokens(currentCtx)}${compactions > 0 ? `, đã compact ${compactions} lần` : ""})`
+      : "";
+  return `Hãy tóm tắt bàn giao ngắn gọn để mở phiên mới${ctxInfo} cho tác vụ "${title}":\n1) Mục tiêu & trạng thái hiện tại đã hoàn thành.\n2) Các file vừa sửa / đường dẫn quan trọng & quyết định kỹ thuật đã chốt.\n3) Lỗi còn tồn tại, lệnh test cần chạy và bước tiếp theo ngay lập tức.`;
+}
+
+async function copyToClipboard(text: string, label: string) {
+  if (!navigator.clipboard) {
+    showToast("Trình duyệt/WebView không hỗ trợ clipboard");
+    return;
+  }
+  await navigator.clipboard.writeText(text);
+  showToast(`Đã copy ${label}`, true);
+}
+
+function renderContextSparklineSvg(s: SessionStat): string {
+  const pts = s.contextSparkline || [];
+  if (pts.length < 2) {
+    return `<span class="ctx-sparkline-empty" title="Chưa đủ bước để vẽ xu hướng">—</span>`;
+  }
+  const w = 84;
+  const h = 26;
+  const padX = 2;
+  const padY = 3;
+  const plotW = w - padX * 2;
+  const plotH = h - padY * 2;
+  const cmpAt = s.contextCompactAt || 150_000;
+  const newAt = s.contextNewSessionAt || 300_000;
+  const maxV = Math.max(newAt * 1.12, ...pts, 1);
+  const act = resolveSessionAction(s);
+  const strokeCol = getSessionActionMeta(act).colorVar;
+
+  const yOf = (val: number) => padY + plotH - Math.min(1, Math.max(0, val / maxV)) * plotH;
+  const coords = pts.map((v, idx) => {
+    const x = padX + (idx / Math.max(1, pts.length - 1)) * plotW;
+    return { x, y: yOf(v) };
+  });
+  const polyPts = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+  const areaPts = `${coords[0].x.toFixed(1)},${(padY + plotH).toFixed(1)} ${polyPts} ${coords[coords.length - 1].x.toFixed(1)},${(padY + plotH).toFixed(1)}`;
+  const lastPt = coords[coords.length - 1];
+  const yCmp = yOf(cmpAt);
+  const yNew = yOf(newAt);
+
+  const svg = `
+    <svg class="ctx-sparkline" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">
+      <line x1="${padX}" y1="${yNew.toFixed(1)}" x2="${w - padX}" y2="${yNew.toFixed(1)}" stroke="var(--chart-rose)" stroke-width="0.8" stroke-dasharray="2,2" opacity="0.55" />
+      <line x1="${padX}" y1="${yCmp.toFixed(1)}" x2="${w - padX}" y2="${yCmp.toFixed(1)}" stroke="var(--chart-amber)" stroke-width="0.8" stroke-dasharray="2,2" opacity="0.55" />
+      <polygon points="${areaPts}" fill="${strokeCol}" fill-opacity="0.14" />
+      <polyline fill="none" stroke="${strokeCol}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" points="${polyPts}" />
+      <circle cx="${lastPt.x.toFixed(1)}" cy="${lastPt.y.toFixed(1)}" r="2.2" fill="${strokeCol}" />
+    </svg>
+  `;
+  return `<button type="button" class="ctx-sparkline-btn" data-action="open-session-analytics" data-sid="${esc(s.conversationId)}" aria-label="Xem biểu đồ Context Window ${esc(s.title)}" title="Bấm xem biểu đồ Context Window chi tiết">${svg}</button>`;
+}
+
+function renderContextAlertStrip(compact = false): string {
+  if (!state) return "";
+  const list = getAlertableSessions(state.telemetry.recentSessions).filter(
+    (s) => !dismissedContextAlerts.has(`${s.conversationId}:${resolveSessionAction(s)}`)
+  );
+  if (list.length === 0) return "";
+  const top = list[0];
+  const act = resolveSessionAction(top);
+  const meta = getSessionActionMeta(act);
+  const isDanger = act === "new_session";
+  const matched = findMatchingOrcaAgent(top);
+  const alertKey = `${top.conversationId}:${act}`;
+  const winLim = top.contextWindowLimit || 1_000_000;
+  const pctTxt = (top.contextWindowPct || (top.currentContext / winLim) * 100).toFixed(1);
+
+  if (compact) {
+    const quickAction =
+      act === "compact"
+        ? matched?.terminalHandle
+          ? `<button type="button" class="btn btn--warn" data-action="send-orca-compact" data-handle="${esc(matched.terminalHandle)}" data-env="${esc(state.settings.remoteOrcaEnv || "")}">/compact</button>`
+          : `<button type="button" class="btn btn--warn" data-action="copy-compact-cmd">/compact</button>`
+        : `<button type="button" class="btn btn--danger-soft" data-action="copy-handoff-prompt" data-title="${esc(top.title)}" data-ctx="${top.currentContext}" data-compactions="${top.compactionCount || 0}">Bàn giao</button>`;
+    return `
+      <div class="ctx-alert-strip ctx-alert-strip--compact ${isDanger ? "ctx-alert-strip--danger" : "ctx-alert-strip--warn"}">
+        <div class="ctx-alert-strip__head">
+          ${icon("alertTriangle")}
+          <span class="action-pill ${meta.badgeCls}">${esc(meta.shortLabel)}</span>
+          <span class="ctx-alert-strip__title">${esc(top.title)}</span>
+          <span class="ctx-alert-strip__stat">${fmtTokens(top.currentContext)}</span>
+        </div>
+        <div class="row-actions row-actions--tight">
+          <button type="button" class="icon-btn" data-action="open-session-analytics" data-sid="${esc(top.conversationId)}" title="Xem biểu đồ Context Window">${icon("chartBar")}</button>
+          ${quickAction}
+          <button type="button" class="icon-btn" data-action="dismiss-ctx-alert" data-key="${esc(alertKey)}" aria-label="Ẩn thông báo">${icon("x")}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const moreBtn =
+    list.length > 1
+      ? `<button type="button" class="pill" data-action="go-tokens-tab" title="Xem tất cả phiên ở tab Tokens">+${list.length - 1} phiên khác</button>`
+      : "";
+  const primaryActions =
+    act === "compact"
+      ? matched?.terminalHandle
+        ? `<button type="button" class="btn btn--warn" data-action="send-orca-compact" data-handle="${esc(matched.terminalHandle)}" data-env="${esc(state.settings.remoteOrcaEnv || "")}">${icon("terminal2")} Gửi /compact</button>`
+        : `<button type="button" class="btn btn--warn" data-action="copy-compact-cmd">${icon("copy")} Copy /compact</button>`
+      : `
+          <button type="button" class="btn btn--danger-soft" data-action="copy-handoff-prompt" data-title="${esc(top.title)}" data-ctx="${top.currentContext}" data-compactions="${top.compactionCount || 0}">${icon("copy")} Prompt bàn giao</button>
+          ${
+            state.activeAccountId && (state.orcaDetected || state.orcaStatus.connected)
+              ? `<button type="button" class="btn" data-action="open-new-session-orca">${icon("plus")} Phiên mới</button>`
+              : ""
+          }
+        `;
+
+  return `
+    <div class="ctx-alert-strip ${isDanger ? "ctx-alert-strip--danger" : "ctx-alert-strip--warn"}">
+      <div class="ctx-alert-strip__top">
+        <div class="ctx-alert-strip__head">
+          ${icon("alertTriangle")}
+          <span class="action-pill ${meta.badgeCls}">${esc(meta.label)}</span>
+          <span class="ctx-alert-strip__title">${esc(top.title)}</span>
+          ${moreBtn}
+        </div>
+        <button type="button" class="icon-btn" data-action="dismiss-ctx-alert" data-key="${esc(alertKey)}" aria-label="Ẩn cảnh báo này">${icon("x")}</button>
+      </div>
+      <div class="ctx-alert-strip__sub">
+        ${fmtTokens(top.currentContext)} / ${fmtTokens(winLim)} (${pctTxt}%) · ${top.compactionCount || 0} compact${top.actionReason ? ` · ${esc(top.actionReason)}` : ""}
+      </div>
+      <div class="ctx-alert-strip__actions">
+        <button type="button" class="btn" data-action="open-session-analytics" data-sid="${esc(top.conversationId)}">${icon("chartBar")} Biểu đồ</button>
+        ${primaryActions}
       </div>
     </div>
   `;
@@ -761,57 +1012,112 @@ function renderSharedTelemetryBlocks(
           .join("")
       : `<tr><td colspan="5" class="quota-note">Chưa có dữ liệu model trong 7 ngày gần đây.</td></tr>`;
 
-  let highStepCount = 0;
+  let newCount = 0;
+  let compactCount = 0;
+  const isLocalScope = !defaultEnv;
   const sessionRows =
     t.recentSessions.length > 0
       ? t.recentSessions
           .map((s) => {
+            const act = resolveSessionAction(s);
+            if (act === "new_session") newCount++;
+            else if (act === "compact") compactCount++;
+            const meta = getSessionActionMeta(act);
             const beacon = getSessionStepBeacon(s, stepLimit);
-            if (beacon.level !== "ok") highStepCount++;
+            const beaconLevel =
+              act === "new_session" ? "danger" : act === "compact" ? "warn" : beacon.level;
             const srcTag = s.source === "claude-code" ? "Claude" : "AGY";
+            const wsTag = s.workspace ? `${s.workspace} · ` : "";
             const modelInfo = s.primaryModel && s.primaryModel !== "—" ? ` · ${s.primaryModel}` : "";
             const optState = s.optimumState || "wait";
             const optScore = Number.isFinite(s.optimumScore) ? s.optimumScore : 100;
             const costTag = s.estimatedCostUsd > 0 ? ` · ${fmtUsd(s.estimatedCostUsd)}` : "";
-            const ctxPct = s.currentContext > 0 ? Math.min(100, (s.currentContext / 200_000) * 100) : 0;
-            const ctxBarColor =
-              ctxPct >= 90 ? "var(--chart-rose)" : ctxPct >= 75 ? "var(--chart-amber)" : "var(--chart-blue)";
-            const ctxMiniHtml =
-              s.currentContext > 0
-                ? `<div class="ctx-mini" title="Ngữ cảnh hiện tại ${fmtTokens(s.currentContext)} / 200K"><i class="ctx-mini__fill" style="width: ${ctxPct.toFixed(1)}%; background-color: ${ctxBarColor}"></i></div>`
+
+            const winLimit = s.contextWindowLimit || 1_000_000;
+            const cmpAt = s.contextCompactAt || 150_000;
+            const newAt = s.contextNewSessionAt || 300_000;
+            const scaleMax = Math.max(newAt * 1.25, s.peakContext || 0, s.currentContext || 0, 1);
+            const currPctBar = Math.min(100, ((s.currentContext || 0) / scaleMax) * 100);
+            const peakPctBar =
+              s.peakContext > s.currentContext * 1.05
+                ? Math.min(100, (s.peakContext / scaleMax) * 100)
+                : 0;
+            const cmpTickPct = Math.min(98, (cmpAt / scaleMax) * 100);
+            const newTickPct = Math.min(98, (newAt / scaleMax) * 100);
+            const winPctTxt = (
+              s.contextWindowPct || (winLimit > 0 ? ((s.currentContext || 0) / winLimit) * 100 : 0)
+            ).toFixed(1);
+            const matchedAgent = isLocalScope ? findMatchingOrcaAgent(s) : null;
+
+            const compactBtn =
+              matchedAgent?.terminalHandle
+                ? `<button type="button" class="btn ${act === "compact" ? "btn--warn" : ""}" data-action="send-orca-compact" data-handle="${esc(matchedAgent.terminalHandle)}" data-env="${esc(defaultEnv)}" title="Gửi /compact lên tab ORCA đang chạy">/compact</button>`
+                : act === "compact"
+                  ? `<button type="button" class="btn btn--warn" data-action="copy-compact-cmd" title="Copy lệnh /compact để dán vào CLI">/compact</button>`
+                  : "";
+            const handoffBtn =
+              act === "new_session"
+                ? `<button type="button" class="btn btn--danger-soft" data-action="copy-handoff-prompt" data-title="${esc(s.title)}" data-ctx="${s.currentContext}" data-compactions="${s.compactionCount || 0}" title="Copy prompt tóm tắt bàn giao sang phiên mới">Bàn giao</button>`
                 : "";
+            const compactCountPill =
+              (s.compactionCount || 0) > 0
+                ? `<span class="pill ${s.compactionCount >= 2 ? "pill--danger" : "pill--warn"}" title="Số lần phiên đã compact / nén lịch sử">×${s.compactionCount} compact</span>`
+                : "";
+            const adviceHtml =
+              (act === "compact" || act === "new_session") && s.actionReason
+                ? `<div class="session-ctx-row__advice">${esc(s.actionReason)}</div>`
+                : "";
+
             return `
-              <tr>
-                <td>
-                  <div class="session-title" title="${esc(s.title)}">${s.isBusy ? "[LIVE] " : ""}${esc(s.title)}</div>
-                  <span class="model-sub-id">${esc(srcTag + modelInfo + costTag)}</span>
-                  ${ctxMiniHtml}
-                </td>
-                <td class="num">
-                  <span class="beacon-cell" title="${esc(beacon.text)} (ngưỡng ${stepLimit}) · Optimum ${optScore}/100">
-                    <span class="beacon beacon--${beacon.level}" aria-label="${esc(beacon.text)}"></span>
-                    <span>${s.stepCount}</span>
+              <div class="session-ctx-row">
+                <div class="session-ctx-row__top">
+                  <div class="session-ctx-row__id">
+                    <div class="session-ctx-row__title-line">
+                      <span class="beacon beacon--${beaconLevel}" aria-label="${esc(meta.label)}"></span>
+                      ${s.isBusy ? `<span class="pill pill--orca">LIVE</span>` : ""}
+                      <button type="button" class="session-title-btn" data-action="open-session-analytics" data-sid="${esc(s.conversationId)}" title="${esc(s.title)}">${esc(s.title)}</button>
+                    </div>
+                    <span class="model-sub-id">${esc(wsTag + srcTag + modelInfo + costTag)}</span>
+                  </div>
+                  <div class="row-actions row-actions--tight">
+                    <span class="action-pill ${meta.badgeCls}">${esc(meta.label)}</span>
+                    ${compactCountPill}
                     <button
                       type="button"
                       class="mini-ring-btn"
                       data-action="open-session-analytics"
                       data-sid="${esc(s.conversationId)}"
-                      aria-label="Optimum ${optScore}/100 · Mở phân tích phiên ${esc(s.title)}"
+                      aria-label="Optimum ${optScore}/100 · Mở biểu đồ Context Window ${esc(s.title)}"
                       title="Optimum ${optScore}/100 · Bấm xem biểu đồ chi tiết"
                     >${renderMiniOptimumRing(optScore, optState)}</button>
+                  </div>
+                </div>
+
+                <div class="session-ctx-row__visual">
+                  <div class="ctx-meter" title="Ngữ cảnh ${fmtTokens(s.currentContext)} / ${fmtTokens(winLimit)} · Mốc /compact ${fmtTokens(cmpAt)} · Mốc đổi phiên ${fmtTokens(newAt)}">
+                    <div class="ctx-meter__fill" style="width: ${currPctBar.toFixed(1)}%; background-color: ${meta.colorVar}"></div>
+                    ${peakPctBar > 0 ? `<span class="ctx-meter__peak" style="left: ${peakPctBar.toFixed(1)}%" title="Đỉnh trước compact: ${fmtTokens(s.peakContext)}"></span>` : ""}
+                    <span class="ctx-meter__tick ctx-meter__tick--warn" style="left: ${cmpTickPct.toFixed(1)}%" title="Mốc nên /compact (${fmtTokens(cmpAt)})"></span>
+                    <span class="ctx-meter__tick ctx-meter__tick--danger" style="left: ${newTickPct.toFixed(1)}%" title="Mốc nên đổi phiên (${fmtTokens(newAt)})"></span>
+                  </div>
+                  ${renderContextSparklineSvg(s)}
+                </div>
+
+                <div class="session-ctx-row__meta">
+                  <span class="session-ctx-row__nums">
+                    <strong>${fmtTokens(s.currentContext)}</strong> / ${fmtTokens(winLimit)} (${winPctTxt}%)${peakPctBar > 0 ? ` · Đỉnh ${fmtTokens(s.peakContext)}` : ""} · Cache ${(s.recentCachePct || 0).toFixed(0)}% · ${s.stepCount} steps · Σ ${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}
                   </span>
-                </td>
-                <td class="num">${fmtTokens(s.inputTokens + s.cacheReadTokens + s.outputTokens)}</td>
-                <td class="num">
                   <div class="row-actions row-actions--tight">
                     <button
                       type="button"
                       class="icon-btn"
                       data-action="open-session-analytics"
                       data-sid="${esc(s.conversationId)}"
-                      aria-label="Phân tích phiên ${esc(s.title)}"
-                      title="Optimum Score, Chi phí & Biểu đồ phiên"
+                      aria-label="Biểu đồ Context Window ${esc(s.title)}"
+                      title="Biểu đồ Context Window, Optimum & Chi phí"
                     >${icon("chartBar")}</button>
+                    ${compactBtn}
+                    ${handoffBtn}
                     <button
                       type="button"
                       class="icon-btn"
@@ -824,17 +1130,25 @@ function renderSharedTelemetryBlocks(
                       title="Mở /resume lên tab ORCA"
                     >${icon("playerPlay")}</button>
                   </div>
-                </td>
-              </tr>
+                </div>
+                ${adviceHtml}
+              </div>
             `;
           })
           .join("")
-      : `<tr><td colspan="4" class="quota-note">Chưa ghi nhận phiên chạy nào.</td></tr>`;
+      : `<p class="quota-note" style="padding: 0.65rem">Chưa ghi nhận phiên chạy nào.</p>`;
 
-  const stepSummaryBadge =
-    highStepCount > 0
-      ? `<span class="pill pill--warn">${icon("alertTriangle")} ${highStepCount} phiên gần/vượt ${stepLimit} step</span>`
-      : `<span class="pill pill--active">${icon("check")} Step tối ưu (&lt;${stepLimit})</span>`;
+  const stepSummaryBadges: string[] = [];
+  if (newCount > 0) {
+    stepSummaryBadges.push(`<span class="pill pill--danger">${icon("alertTriangle")} ${newCount} nên đổi phiên</span>`);
+  }
+  if (compactCount > 0) {
+    stepSummaryBadges.push(`<span class="pill pill--warn">${icon("alertTriangle")} ${compactCount} nên /compact</span>`);
+  }
+  if (stepSummaryBadges.length === 0) {
+    stepSummaryBadges.push(`<span class="pill pill--active">${icon("check")} Context tối ưu</span>`);
+  }
+  const stepSummaryBadge = `<div class="row-actions row-actions--tight">${stepSummaryBadges.join("")}</div>`;
 
   const pWeekIn = weekTotal > 0 ? (t.weekInputTokens / weekTotal) * 100 : 0;
   const pWeekCa = weekTotal > 0 ? (t.weekCacheReadTokens / weekTotal) * 100 : 0;
@@ -911,20 +1225,11 @@ function renderSharedTelemetryBlocks(
 
     <section class="section-block">
       <div class="row-between">
-        <h2 class="section-block__title">Phiên gần đây (Đèn hiệu Step)</h2>
+        <h2 class="section-block__title">Context Window từng phiên</h2>
         ${stepSummaryBadge}
       </div>
-      <table class="spec-table">
-        <thead>
-          <tr>
-            <th>Phiên</th>
-            <th class="num">Steps</th>
-            <th class="num">Tokens</th>
-            <th class="num">ORCA</th>
-          </tr>
-        </thead>
-        <tbody>${sessionRows}</tbody>
-      </table>
+      <div class="session-ctx-legend">Xanh: Tối ưu · Vàng: Nên /compact · Đỏ: Đổi phiên · Vạch đứng: mốc hiệu quả</div>
+      <div class="session-ctx-list">${sessionRows}</div>
     </section>
   `;
 }
@@ -939,11 +1244,18 @@ function renderOrcaFleetBlock(envSelector: string): string {
             const stCls = ag.state === "working" ? "beacon--warn" : "beacon--ok";
             const stTxt = ag.state === "working" ? "Running" : "Idle";
             const handle = ag.terminalHandle || "";
+            const matchedSess = findMatchingSessionForOrcaAgent(ag);
+            const sessAct = matchedSess ? resolveSessionAction(matchedSess) : "";
+            const sessMeta = matchedSess ? getSessionActionMeta(sessAct) : null;
+            const ctxBadge =
+              matchedSess && matchedSess.currentContext > 0 && sessMeta
+                ? `<button type="button" class="action-pill ${sessMeta.badgeCls}" data-action="open-session-analytics" data-sid="${esc(matchedSess.conversationId)}" title="Ngữ cảnh phiên · Bấm xem biểu đồ Context Window">${fmtTokens(matchedSess.currentContext)} · ${esc(sessMeta.shortLabel)}</button>`
+                : "";
             const actions = handle
               ? `
                 <div class="row-actions row-actions--tight">
                   <button type="button" class="icon-btn" data-action="focus-orca-tab" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" aria-label="Focus tab" title="Focus tab trong ORCA">${icon("focus2")}</button>
-                  <button type="button" class="btn" data-action="send-orca-compact" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" title="Gửi /compact lên tab này">/compact</button>
+                  <button type="button" class="btn ${sessAct === "compact" ? "btn--warn" : ""}" data-action="send-orca-compact" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" title="Gửi /compact lên tab này">/compact</button>
                   <button type="button" class="icon-btn" data-action="smart-handoff-tab" data-handle="${esc(handle)}" data-env="${esc(envSelector)}" aria-label="Đổi sang tài khoản nhiều quota nhất" title="Đổi sang TK dư nhiều % nhất & continue">${icon("bolt")}</button>
                 </div>
               `
@@ -956,6 +1268,7 @@ function renderOrcaFleetBlock(envSelector: string): string {
                     <span class="beacon ${stCls}" aria-hidden="true"></span>
                     <span>${esc(ag.repo || ag.agent)}</span>
                     <span class="pill">${esc(ag.agent)} · ${esc(stTxt)}</span>
+                    ${ctxBadge}
                   </div>
                   <span class="fleet-row__sub">${esc(ag.workspace || ag.title || "ORCA tab")}</span>
                 </div>
@@ -1155,6 +1468,7 @@ function renderSettingsPanel(): string {
   const es = state.einkStatus;
   const hasEinkTarget = Boolean(s.einkDeviceId.trim() || s.einkDeviceName.trim());
   const selectedDevLabel = s.einkDeviceName || s.einkDeviceId || "Chưa chọn thiết bị";
+  const selectedMacHint = s.einkDeviceId && s.einkDeviceId !== s.einkDeviceName ? ` · ID/MAC: ${s.einkDeviceId}` : "";
   const envTelemetry =
     es.lastBattMv != null && es.lastBattMv > 0
       ? ` · Pin ${(es.lastBattMv / 1000).toFixed(1)}v${es.lastTempC != null ? ` · ${es.lastTempC}°C` : ""}`
@@ -1260,7 +1574,10 @@ function renderSettingsPanel(): string {
             ${renderSwitch("toggle-sync-orca", s.syncOrcaOnSwitch, "Đồng bộ chuyển tài khoản sang ORCA")}
           </div>
           <div class="settings-item">
-            <span class="setting-row__label">StatusLine trong terminal ORCA</span>
+            <div class="setting-row__info">
+              <span class="setting-row__label">StatusLine trong terminal ORCA</span>
+              <span class="setting-row__hint">Thay thế dòng mặc định của agy CLI (thông tin model, tips). Tắt để hiển thị mặc định của agy.</span>
+            </div>
             ${renderSwitch("toggle-statusline", s.orcaStatuslineEnabled, "StatusLine trong terminal ORCA")}
           </div>
           <div class="settings-item">
@@ -1271,6 +1588,16 @@ function renderSettingsPanel(): string {
             <button type="button" class="btn ${(mcp.agyInstalled || mcp.claudeInstalled) ? "" : "btn--primary"}" data-action="install-mcp">
               ${icon("plugConnected")} ${(mcp.agyInstalled && mcp.claudeInstalled) ? "Cập nhật" : "Cài MCP"}
             </button>
+          </div>
+          <div class="settings-item settings-item--stack">
+            <div class="setting-row__info">
+              <label class="field__label" for="custom-ca-input">Chứng chỉ CA công ty / Proxy TLS (tùy chọn)</label>
+              <span class="setting-row__hint">Tự nạp Mozilla + OS Root CA; nếu mạng công ty có proxy HTTPS riêng, dán đường dẫn file <code>.pem</code> / <code>.crt</code> / <code>.cer</code></span>
+            </div>
+            <div class="search-bar">
+              <input type="text" id="custom-ca-input" class="text-input" value="${esc(s.customCaCertPath)}" placeholder="C:\\certs\\company-ca.crt hoặc /path/to/ca.pem" />
+              <button type="button" class="btn" id="save-custom-ca-btn">Lưu CA</button>
+            </div>
           </div>
         </div>
       </section>
@@ -1368,18 +1695,23 @@ function renderSettingsPanel(): string {
             <div class="row-between">
               <div class="setting-row__info">
                 <span class="setting-row__label">Thiết bị: <strong>${esc(selectedDevLabel)}</strong></span>
-                <span class="setting-row__hint">Tương thích chuẩn BLE DIY-2_13C (FW v0.8 / v0.9) · Ngắt elink-config trên web trước khi quét</span>
+                <span class="setting-row__hint">Tương thích chuẩn BLE DIY-2_13C (FW v0.8 / v0.9)${esc(selectedMacHint)} · Ngắt elink-config trên web trước khi quét</span>
               </div>
-              <button type="button" class="btn" data-action="eink-scan" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
-                ${icon("bluetooth")} ${einkScanBusy ? "Đang quét…" : "Quét E-Ink"}
-              </button>
+              <div class="row-actions row-actions--tight">
+                <button type="button" class="btn" data-action="eink-scan" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
+                  ${icon("bluetooth")} ${einkScanBusy ? "Đang quét…" : "Quét E-Ink"}
+                </button>
+                <button type="button" class="btn" data-action="eink-open-web-bridge" title="Mở cầu nối Chrome/Edge Web Bluetooth để quét &amp; đẩy trực tiếp rồi lưu MAC về zSD">
+                  Cầu nối Chrome/Edge (Web BLE)
+                </button>
+              </div>
             </div>
             <div class="search-bar">
-              <input type="text" id="eink-target-input" class="text-input" maxlength="40" value="${esc(einkTargetInputVal)}" placeholder="Nhập mã thiết bị hoặc MAC, VD: DIY-2_13C-2ABF" />
+              <input type="text" id="eink-target-input" class="text-input" maxlength="40" value="${esc(einkTargetInputVal)}" placeholder="Nhập tên hoặc MAC, VD: DIY-2_13C-2ABF hoặc 18BC5A7C2ABF" />
               <button type="button" class="btn" data-action="eink-scan-target" ${einkScanBusy ? 'data-state="loading" disabled' : ""}>
                 ${icon("bluetooth")} ${einkScanBusy ? "Đang tìm…" : "Tìm đích danh"}
               </button>
-              <button type="button" class="btn" data-action="eink-save-manual-target" title="Lưu thẳng mã thiết bị để đẩy ngay">Lưu mã</button>
+              <button type="button" class="btn" data-action="eink-save-manual-target" title="Lưu thẳng mã thiết bị hoặc MAC 12 ký tự để đẩy ngay">Lưu mã</button>
             </div>
             <div class="row-between">
               <span class="setting-row__hint">Hiện tất cả thiết bị BLE xung quanh (chẩn đoán)</span>
@@ -1393,6 +1725,9 @@ function renderSettingsPanel(): string {
               </button>
               <button type="button" class="btn" data-action="eink-sync-clock" ${einkClockBusy || es.busy || !hasEinkTarget ? "disabled" : ""}>
                 ${einkClockBusy ? "Đang đồng bộ…" : isPortraitLayout ? "Về lịch gốc (Mode 16)" : "Về đồng hồ"}
+              </button>
+              <button type="button" class="btn" data-action="eink-open-web-bridge">
+                Cầu nối Chrome/Edge (Web BLE)
               </button>
             </div>
           </div>
@@ -1595,10 +1930,203 @@ function renderStepCostChartSvg(steps: EnrichedSessionStep[], highlightStep: num
   return `<svg class="analytics-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ chi phí từng bước">${parts.join("")}</svg>`;
 }
 
+function renderContextGaugeBar(r: SessionAnalyticsReport): string {
+  const winLimit = r.contextWindowLimit || 1_000_000;
+  const cmpAt = r.ctxCompactThreshold || 150_000;
+  const newAt = r.ctxNewSessionThreshold || 300_000;
+  const autoAt = r.autoCompactAt || 500_000;
+  const scaleMax = Math.max(winLimit, r.peakContext || 0, r.currentContext || 0, 1);
+  const act = r.optimum?.recommendedAction || "continue";
+  const meta = getSessionActionMeta(act);
+  const zOkW = Math.min(100, (cmpAt / scaleMax) * 100);
+  const zWarnW = Math.max(0, Math.min(100, (newAt / scaleMax) * 100) - zOkW);
+  const currW = Math.min(100, ((r.currentContext || 0) / scaleMax) * 100);
+  const peakLeft =
+    r.peakContext > r.currentContext * 1.04
+      ? Math.min(99, (r.peakContext / scaleMax) * 100)
+      : 0;
+  const autoLeft = Math.min(99, (autoAt / scaleMax) * 100);
+
+  return `
+    <div class="ctx-gauge">
+      <div class="ctx-gauge__track" title="Hiện tại ${fmtTokens(r.currentContext)} / ${fmtTokens(winLimit)} (${(r.optimum?.windowPct || 0).toFixed(1)}%)">
+        <div class="ctx-gauge__zones" aria-hidden="true">
+          <span class="ctx-gauge__zone ctx-gauge__zone--ok" style="width: ${zOkW.toFixed(1)}%"></span>
+          <span class="ctx-gauge__zone ctx-gauge__zone--warn" style="width: ${zWarnW.toFixed(1)}%"></span>
+          <span class="ctx-gauge__zone ctx-gauge__zone--danger" style="flex: 1"></span>
+        </div>
+        <div class="ctx-gauge__fill" style="width: ${currW.toFixed(1)}%; background-color: ${meta.colorVar}"></div>
+        ${peakLeft > 0 ? `<span class="ctx-gauge__marker ctx-gauge__marker--peak" style="left: ${peakLeft.toFixed(1)}%" title="Đỉnh phiên: ${fmtTokens(r.peakContext)}"></span>` : ""}
+        <span class="ctx-gauge__marker ctx-gauge__marker--auto" style="left: ${autoLeft.toFixed(1)}%" title="Mốc tự nén (Auto-compact): ${fmtTokens(autoAt)}"></span>
+      </div>
+      <div class="ctx-gauge__legend">
+        <span>Hiện tại <strong>${fmtTokens(r.currentContext)}</strong></span>
+        <span style="color: var(--chart-amber)">/compact ${fmtTokens(cmpAt)}</span>
+        <span style="color: var(--chart-rose)">Đổi phiên ${fmtTokens(newAt)}</span>
+        <span>Auto ${fmtTokens(autoAt)}</span>
+        <span>Window ${fmtTokens(winLimit)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderContextWindowTrajectorySvg(
+  r: SessionAnalyticsReport,
+  highlightStep: number | null
+): string {
+  const tl: ContextTimelinePoint[] = r.contextTimeline || [];
+  if (!tl.length) {
+    return `<p class="quota-note">Chưa có dữ liệu lịch sử Context Window.</p>`;
+  }
+  const w = 660;
+  const h = 196;
+  const padL = 52;
+  const padR = 14;
+  const padT = 18;
+  const padB = 24;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const cmpAt = Number(r.ctxCompactThreshold || 150_000);
+  const newAt = Number(r.ctxNewSessionThreshold || 300_000);
+  const autoAt = Number(r.autoCompactAt || 500_000);
+  const peakInTl = Math.max(...tl.map((p) => Number(p.totalInputTokens || 0)), 1);
+  const maxY = Math.max(newAt * 1.18, peakInTl * 1.08, 1);
+
+  const yOf = (val: number) =>
+    padT + plotH - Math.min(1, Math.max(0, val / maxY)) * plotH;
+
+  const parts: string[] = [];
+
+  // Subtle zone background bands: amber [cmpAt..newAt], rose [newAt..maxY]
+  const yCmp = yOf(cmpAt);
+  const yNew = yOf(newAt);
+  if (cmpAt < maxY) {
+    const bandTop = newAt < maxY ? yNew : padT;
+    const bandH = Math.max(0, yCmp - bandTop);
+    if (bandH > 0) {
+      parts.push(
+        `<rect x="${padL}" y="${bandTop.toFixed(1)}" width="${plotW}" height="${bandH.toFixed(1)}" fill="var(--chart-amber)" fill-opacity="0.06" />`
+      );
+    }
+  }
+  if (newAt < maxY) {
+    const bandH = Math.max(0, yNew - padT);
+    if (bandH > 0) {
+      parts.push(
+        `<rect x="${padL}" y="${padT}" width="${plotW}" height="${bandH.toFixed(1)}" fill="var(--chart-rose)" fill-opacity="0.06" />`
+      );
+    }
+  }
+
+  for (let i = 0; i <= 4; i++) {
+    const frac = i / 4;
+    const y = padT + plotH - frac * plotH;
+    parts.push(
+      `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="var(--color-rule)" stroke-dasharray="3,3" />`
+    );
+    parts.push(
+      `<text x="${padL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">${esc(fmtTokens(maxY * frac))}</text>`
+    );
+  }
+
+  const thresholds: [number, string, string][] = [
+    [cmpAt, "var(--chart-amber)", `/compact ${fmtTokens(cmpAt)}`],
+    [newAt, "var(--chart-rose)", `Đổi phiên ${fmtTokens(newAt)}`],
+  ];
+  if (autoAt <= maxY * 1.05 && peakInTl >= autoAt * 0.7) {
+    thresholds.push([autoAt, "var(--chart-purple)", `Auto ${fmtTokens(autoAt)}`]);
+  }
+  thresholds.forEach(([lvl, col, lbl]) => {
+    if (lvl <= maxY * 1.02) {
+      const y = yOf(lvl);
+      parts.push(
+        `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="${col}" stroke-width="1.2" stroke-dasharray="5,3" opacity="0.9" />`
+      );
+      parts.push(
+        `<text x="${w - padR - 4}" y="${Math.max(padT + 9, y - 3).toFixed(1)}" text-anchor="end" fill="${col}" font-size="9" font-family="var(--font-mono)" font-weight="700">${esc(lbl)}</text>`
+      );
+    }
+  });
+
+  const n = tl.length;
+  const xOf = (idx: number) =>
+    n === 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW;
+  const lblStep = Math.max(1, Math.ceil(n / 7));
+
+  const coords = tl.map((p, idx) => ({
+    x: xOf(idx),
+    y: yOf(Number(p.totalInputTokens || 0)),
+    p,
+    idx,
+  }));
+
+  const linePts = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  if (coords.length > 1) {
+    const areaPts = `${coords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} ${linePts} ${coords[coords.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)}`;
+    parts.push(
+      `<polygon points="${areaPts}" fill="var(--chart-blue)" fill-opacity="0.12" pointer-events="none" />`
+    );
+    parts.push(
+      `<polyline fill="none" stroke="var(--chart-blue)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${linePts}" pointer-events="none" />`
+    );
+  } else {
+    parts.push(
+      `<circle cx="${coords[0].x.toFixed(1)}" cy="${coords[0].y.toFixed(1)}" r="4" fill="var(--chart-blue)" pointer-events="none" />`
+    );
+  }
+
+  let compactCounter = 0;
+  coords.forEach(({ x, y, p, idx }) => {
+    if (p.isCompaction) {
+      compactCounter++;
+      parts.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--chart-cyan)" stroke-width="1.3" stroke-dasharray="3,2" opacity="0.85" pointer-events="none" />`
+      );
+      parts.push(
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="var(--chart-cyan)" stroke="var(--color-paper)" stroke-width="1.3" pointer-events="none" />`
+      );
+      const tagY = Math.max(padT + 10, y - 8);
+      parts.push(
+        `<text x="${x.toFixed(1)}" y="${tagY.toFixed(1)}" text-anchor="middle" fill="var(--chart-cyan)" font-size="9" font-family="var(--font-mono)" font-weight="700">C${compactCounter}</text>`
+      );
+    } else if (p.isCacheReset) {
+      parts.push(
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.6" fill="var(--color-paper)" stroke="var(--chart-rose)" stroke-width="1.8" pointer-events="none" />`
+      );
+    }
+
+    if (highlightStep === p.stepIndex) {
+      parts.push(
+        `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--color-ink)" stroke-width="1.2" opacity="0.65" pointer-events="none" />`
+      );
+      parts.push(
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.6" fill="none" stroke="var(--color-ink)" stroke-width="1.6" pointer-events="none" />`
+      );
+    }
+
+    if (idx === 0 || idx === n - 1 || (idx % lblStep === 0 && n - 1 - idx >= Math.ceil(lblStep * 0.6))) {
+      parts.push(
+        `<text x="${x.toFixed(1)}" y="${h - 5}" text-anchor="middle" fill="var(--color-muted)" font-size="9.5" font-family="var(--font-mono)" font-weight="600">#${p.stepIndex}</text>`
+      );
+    }
+
+    const hitW = n > 1 ? plotW / n : plotW;
+    const hitX = n > 1 ? Math.max(padL, x - hitW / 2) : padL;
+    parts.push(
+      `<rect class="ctx-chart-hit" data-tidx="${idx}" data-step="${p.stepIndex}" x="${hitX.toFixed(1)}" y="${padT}" width="${Math.max(5, hitW).toFixed(1)}" height="${plotH}" fill="transparent" style="cursor: pointer" />`
+    );
+  });
+
+  return `<svg class="analytics-svg analytics-svg--wide" viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ Context Window toàn phiên">${parts.join("")}</svg>`;
+}
+
 function renderStepContextChartSvg(
   steps: EnrichedSessionStep[],
   ctxCrit: number,
-  highlightStep: number | null
+  highlightStep: number | null,
+  ctxCompactAt?: number,
+  ctxNewSessionAt?: number
 ): string {
   if (!steps.length) {
     return `<p class="quota-note">Chưa có dữ liệu ngữ cảnh từng bước.</p>`;
@@ -1615,8 +2143,8 @@ function renderStepContextChartSvg(
     (s) => Number(s.cachedTokens || 0) + Number(s.uncachedInputTokens || 0) + Number(s.outputTokens || 0)
   );
   const maxV = Math.max(...totals, 1);
-  const crit = Number(ctxCrit || 200_000);
-  const warn = Math.round(crit * 0.75);
+  const crit = Number(ctxNewSessionAt || ctxCrit || 200_000);
+  const warn = Number(ctxCompactAt || Math.round(crit * 0.75));
 
   const parts: string[] = [];
   for (let i = 0; i <= 4; i++) {
@@ -1917,6 +2445,38 @@ function renderModalContent(): string {
       `;
     }
 
+    const winLimit = r.contextWindowLimit || o.contextWindowLimit || 1_000_000;
+    const winPct = o.windowPct || (winLimit > 0 ? (r.currentContext / winLimit) * 100 : 0);
+    const matchedSessionRow = state?.telemetry.recentSessions.find((s) => s.conversationId === r.sessionId);
+    const matchedOrcaAgent = matchedSessionRow ? findMatchingOrcaAgent(matchedSessionRow) : null;
+    const forecastTxt =
+      o.recommendedAction === "new_session"
+        ? "Đã qua mốc Đổi phiên"
+        : o.recommendedAction === "compact"
+          ? "Đang ở vùng /compact"
+          : o.estStepsToCompact
+            ? `~${o.estStepsToCompact} bước → /compact`
+            : "Ổn định";
+    const growthTxt =
+      o.avgCtxGrowthPerStep !== 0
+        ? `${o.avgCtxGrowthPerStep > 0 ? "+" : ""}${fmtTokens(o.avgCtxGrowthPerStep)}/bước`
+        : "Chưa đủ mẫu";
+    const compactCountCol =
+      (r.compactionCount || 0) >= 2
+        ? "var(--chart-rose)"
+        : (r.compactionCount || 0) === 1
+          ? "var(--chart-amber)"
+          : "var(--color-ink)";
+    const compHistoryHtml =
+      r.compactions && r.compactions.length > 0
+        ? `<div class="ctx-compaction-strip">Lịch sử nén: ${r.compactions
+            .map(
+              (c, i) =>
+                `<span class="pill">C${i + 1} #${c.stepIndex}: ${fmtTokens(c.beforeTokens)} → ${fmtTokens(c.afterTokens)} (-${c.reductionPct.toFixed(0)}%)</span>`
+            )
+            .join("")}</div>`
+        : "";
+
     return `
       <div class="modal__head">
         <div style="min-width: 0; flex: 1">
@@ -1942,13 +2502,50 @@ function renderModalContent(): string {
             </svg>
             <div class="ring-val" style="color: ${scoreColor}">${o.score}</div>
           </div>
-          <div>
+          <div style="min-width: 0">
             <div class="opt-hero__top">
-              <span class="optimum-badge optimum-badge--${esc(o.state)}">${esc(o.label)}</span>
+              <span class="optimum-badge optimum-badge--${esc(o.state)}">${esc(o.actionTitle || o.label)}</span>
               <span class="setting-row__hint">Biên ${esc(fmtUsd(o.marginalCost))}/bước · TB ${esc(fmtUsd(o.meanCost))}/bước</span>
             </div>
             <div class="opt-hero__reason">${esc(reasonLead)}</div>
+            ${o.actionGuide ? `<div class="opt-guide">${esc(o.actionGuide)}</div>` : ""}
             ${reasonDetailsHtml}
+            <div class="opt-signals">
+              <div class="opt-sig">
+                <span class="opt-sig__k">Context Window</span>
+                <strong class="opt-sig__v">${fmtTokens(r.currentContext)} / ${fmtTokens(winLimit)}</strong>
+                <span class="opt-sig__sub">${winPct.toFixed(1)}% cửa sổ</span>
+              </div>
+              <div class="opt-sig">
+                <span class="opt-sig__k">Số lần Compact</span>
+                <strong class="opt-sig__v" style="color: ${compactCountCol}">${r.compactionCount || 0} lần</strong>
+                <span class="opt-sig__sub">${(r.compactionCount || 0) >= 2 ? "Nên mở phiên mới" : (r.compactionCount || 0) === 1 ? "Đã nén 1 lần" : "Chưa nén"}</span>
+              </div>
+              <div class="opt-sig">
+                <span class="opt-sig__k">Dự báo mốc</span>
+                <strong class="opt-sig__v">${esc(forecastTxt)}</strong>
+                <span class="opt-sig__sub">${esc(growthTxt)}</span>
+              </div>
+              <div class="opt-sig">
+                <span class="opt-sig__k">Cache gần đây</span>
+                <strong class="opt-sig__v" style="color: var(--chart-cyan)">${(o.recentCachePct || 0).toFixed(0)}%</strong>
+                <span class="opt-sig__sub">${o.cacheResetStep ? `Mất cache #${o.cacheResetStep}` : "Cache ổn định"}</span>
+              </div>
+            </div>
+            <div class="opt-actions">
+              ${
+                matchedOrcaAgent?.terminalHandle
+                  ? `<button type="button" class="btn btn--warn" data-action="modal-send-compact" data-handle="${esc(matchedOrcaAgent.terminalHandle)}" data-env="${esc(state?.settings.remoteOrcaEnv || "")}">${icon("terminal2")} Gửi /compact tới ORCA</button>`
+                  : ""
+              }
+              <button type="button" class="btn" data-action="copy-compact-cmd">${icon("copy")} Copy /compact</button>
+              <button type="button" class="btn ${o.recommendedAction === "new_session" ? "btn--danger-soft" : ""}" data-action="copy-handoff-prompt" data-title="${esc(r.title)}" data-ctx="${r.currentContext}" data-compactions="${r.compactionCount || 0}">${icon("copy")} Copy prompt bàn giao</button>
+              ${
+                state?.activeAccountId && (state.orcaDetected || state.orcaStatus.connected)
+                  ? `<button type="button" class="btn" data-action="open-new-session-orca">${icon("plus")} Mở phiên mới (ORCA)</button>`
+                  : ""
+              }
+            </div>
           </div>
         </div>
 
@@ -1971,7 +2568,7 @@ function renderModalContent(): string {
           <div class="analytics-krow">
             <span class="analytics-krow__label">Ngữ cảnh</span>
             <strong class="analytics-krow__val" style="color: var(--chart-blue)">${fmtTokens(r.currentContext)}</strong>
-            <span class="analytics-krow__sub">${o.ctxPct.toFixed(1)}% / ${fmtTokens(r.ctxCrit)}${r.peakContext > r.currentContext ? ` · đỉnh ${fmtTokens(r.peakContext)}` : ""}</span>
+            <span class="analytics-krow__sub">${o.ctxPct.toFixed(1)}% / ${fmtTokens(r.ctxNewSessionThreshold || r.ctxCrit)}${r.peakContext > r.currentContext ? ` · đỉnh ${fmtTokens(r.peakContext)}` : ""}</span>
           </div>
           <div class="ctx-mini" style="margin: 0 0 0.2rem">
             <i class="ctx-mini__fill" style="width: ${ctxPct.toFixed(1)}%; background-color: ${ctxBarCol}"></i>
@@ -1981,6 +2578,17 @@ function renderModalContent(): string {
             <strong class="analytics-krow__val">${fmtTokens(r.totalTokens)}</strong>
             <span class="analytics-krow__sub">Cache <strong style="color: var(--chart-cyan)">${r.cacheHitPct.toFixed(1)}%</strong> · Ra ${fmtTokens(r.outputTokens)} · ${fmtUsd(ct.meanCost)}/bước</span>
           </div>
+        </div>
+
+        <div class="analytics-box ctx-window-box">
+          <div class="analytics-box__hdr">
+            <span class="analytics-box__title">${icon("chartBar")} Biểu đồ Context Window toàn phiên</span>
+            <span class="pill">${fmtTokens(winLimit)} window · Auto ${fmtTokens(r.autoCompactAt || 500_000)}</span>
+          </div>
+          ${renderContextGaugeBar(r)}
+          ${renderContextWindowTrajectorySvg(r, analyticsHighlightStep)}
+          <div class="analytics-chart-note">Đường xanh: tổng input/lượt · C1/C2 (cyan): điểm compact/tự nén · Vòng đỏ: mất cache · Di chuột hoặc bấm điểm để soi bước.</div>
+          ${compHistoryHtml}
         </div>
 
         <div class="analytics-charts-grid">
@@ -2007,8 +2615,8 @@ function renderModalContent(): string {
                 <span class="comp-legend__item"><i class="comp-dot" style="background-color: var(--chart-purple)"></i>Out</span>
               </div>
             </div>
-            ${renderStepContextChartSvg(stepsSeries, r.ctxCrit, analyticsHighlightStep)}
-            <div class="analytics-chart-note">Vạch đứt 150K / 200K cảnh báo khi ngữ cảnh phình to làm chậm &amp; tăng chi phí mỗi lượt.</div>
+            ${renderStepContextChartSvg(stepsSeries, r.ctxCrit, analyticsHighlightStep, r.ctxCompactThreshold, r.ctxNewSessionThreshold)}
+            <div class="analytics-chart-note">Vạch đứt ${fmtTokens(r.ctxCompactThreshold || 150_000)} / ${fmtTokens(r.ctxNewSessionThreshold || r.ctxCrit)} cảnh báo khi ngữ cảnh phình to làm chậm &amp; tăng chi phí mỗi lượt.</div>
           </div>
         </div>
 
@@ -2198,6 +2806,7 @@ function renderModalContent(): string {
   const native = state?.nativeLogin;
   const waiting = signInState.active;
   const modalHeading = reauthTargetEmail ? "Xác thực lại tài khoản Google" : "Thiết lập tài khoản Google";
+  const isTlsErr = /x509|tls|certificate|chứng chỉ/i.test(modalCodeError);
   return `
     <div class="modal__head">
       <h2 class="modal__title">${modalHeading}</h2>
@@ -2210,7 +2819,7 @@ function renderModalContent(): string {
           : ""
       }
       ${
-        native?.signedIn && !waiting && !reauthTargetEmail
+        native?.signedIn && !waiting
           ? `
             <div class="setting-row">
               <div class="setting-row__info">
@@ -2231,6 +2840,19 @@ function renderModalContent(): string {
               <span class="field__helper">Nhấn nút bên dưới để mở trình duyệt 1 lần; sau khi chọn tài khoản Google, copy đoạn mã ("code into your application") rồi dán vào zSD.</span>
             </div>
             ${modalCodeError ? `<span class="field__helper field__helper--error">${esc(modalCodeError)}</span>` : ""}
+            ${
+              isTlsErr
+                ? `
+                  <div class="field">
+                    <label class="field__label" for="modal-custom-ca-input">Đường dẫn chứng chỉ CA công ty (.pem / .crt / .cer)</label>
+                    <div class="search-bar">
+                      <input type="text" id="modal-custom-ca-input" class="text-input" value="${esc(state?.settings.customCaCertPath || "")}" placeholder="C:\\certs\\company-ca.crt hoặc /path/to/ca.pem" />
+                      <button type="button" class="btn btn--primary" id="modal-save-ca-retry-btn" ${modalBusy ? "disabled" : ""}>Lưu CA &amp; Thử lại</button>
+                    </div>
+                  </div>
+                `
+                : ""
+            }
             <button type="button" class="btn btn--primary" id="modal-start-signin-btn" ${modalBusy ? 'data-state="loading" disabled' : ""}>
               ${modalBusy ? "Đang khởi tạo…" : reauthTargetEmail ? "Mở trình duyệt xác thực lại" : "Đăng nhập Google qua agy"}
             </button>
@@ -2314,6 +2936,11 @@ function render() {
     ? ` · Update ${state.otaInfo.latestVersion || ""}`
     : "";
   const hasEinkQuick = s.einkEnabled && Boolean(s.einkDeviceId.trim() || s.einkDeviceName.trim());
+  const alertCount = getAlertableSessions(state.telemetry.recentSessions).length;
+  const topAlertHtml =
+    !s.compactMode && (activeTab === "quota" || activeTab === "tokens")
+      ? renderContextAlertStrip(false)
+      : "";
 
   rootEl.innerHTML = `
     <div class="shell">
@@ -2346,7 +2973,7 @@ function render() {
       <div class="tabs-bar">
         <div class="tablist" role="tablist" aria-label="Chế độ xem zSD">
           <button type="button" role="tab" class="tab" id="tab-quota" aria-selected="${activeTab === "quota"}" data-tab="quota">Quota (${state.accounts.length})</button>
-          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens</button>
+          <button type="button" role="tab" class="tab" id="tab-tokens" aria-selected="${activeTab === "tokens"}" data-tab="tokens">Tokens${alertCount > 0 ? ` <span class="tab-alert-badge" aria-label="${alertCount} phiên cần xử lý">${alertCount}</span>` : ""}</button>
           <button type="button" role="tab" class="tab" id="tab-remote" aria-selected="${activeTab === "remote"}" data-tab="remote">${esc(remoteLabel)}</button>
           <button type="button" role="tab" class="tab" id="tab-settings" aria-selected="${activeTab === "settings"}" data-tab="settings">Cài đặt</button>
         </div>
@@ -2355,6 +2982,7 @@ function render() {
 
       <main class="content">
         <div role="tabpanel" aria-labelledby="tab-${activeTab}">
+          ${topAlertHtml}
           ${mainHtml}
         </div>
       </main>
@@ -2492,6 +3120,95 @@ function syncModal() {
         analyticsSubTab = "steps";
         syncModal();
         dlg.querySelector(`.step-row[data-step="${idx}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    });
+
+    const timelinePts = r.contextTimeline || [];
+    const compMap = new Map((r.compactions || []).map((c) => [c.stepIndex, c]));
+    dlg.querySelectorAll<SVGRectElement>(".ctx-chart-hit[data-tidx]").forEach((rect) => {
+      rect.addEventListener("mousemove", (evt) => {
+        if (!tooltipEl) return;
+        const tidx = Number(rect.dataset.tidx);
+        const pt = timelinePts[tidx];
+        if (!pt) return;
+        const compEv = compMap.get(pt.stepIndex);
+        const cmpAt = r.ctxCompactThreshold || 150_000;
+        const cmpPct = cmpAt > 0 ? (pt.totalInputTokens / cmpAt) * 100 : 0;
+        const winLimit = r.contextWindowLimit || 1_000_000;
+        tooltipEl.innerHTML = `
+          <div class="analytics-tooltip__head">Bước #${pt.stepIndex}${pt.isCompaction ? " · Compact / Nén" : pt.isCacheReset ? " · Mất Cache" : ""}</div>
+          <div class="analytics-tooltip__row"><span>Context Window:</span><strong style="color: var(--chart-blue)">${fmtTokens(pt.totalInputTokens)} (${pt.windowPct.toFixed(1)}% / ${fmtTokens(winLimit)})</strong></div>
+          <div class="analytics-tooltip__row"><span>So với mốc /compact:</span><span>${cmpPct.toFixed(0)}% (${fmtTokens(cmpAt)})</span></div>
+          <div class="analytics-tooltip__row" style="color: var(--color-muted)"><span>Cached / Mới / Out:</span><span>${fmtTokens(pt.cachedTokens)} / ${fmtTokens(pt.uncachedInputTokens)} / ${fmtTokens(pt.outputTokens)}</span></div>
+          <div class="analytics-tooltip__row"><span>Cache Hit:</span><strong style="color: var(--chart-cyan)">${pt.cacheHitPct.toFixed(1)}%</strong></div>
+          ${compEv ? `<div class="analytics-tooltip__row" style="color: var(--chart-cyan); margin-top: 0.2rem"><span>Nén ngữ cảnh:</span><strong>${fmtTokens(compEv.beforeTokens)} → ${fmtTokens(compEv.afterTokens)} (-${compEv.reductionPct.toFixed(0)}%)</strong></div>` : ""}
+          ${pt.isCacheReset ? `<div class="analytics-tooltip__row" style="color: var(--chart-rose); margin-top: 0.2rem"><span>Cảnh báo:</span><strong>Cache hit tụt dưới 20%</strong></div>` : ""}
+        `;
+        tooltipEl.style.display = "block";
+        const ttW = tooltipEl.offsetWidth || 230;
+        const ttH = tooltipEl.offsetHeight || 135;
+        const left = Math.min(window.innerWidth - ttW - 10, Math.max(8, evt.clientX + 12));
+        const top = Math.min(window.innerHeight - ttH - 10, Math.max(8, evt.clientY + 12));
+        tooltipEl.style.left = `${left}px`;
+        tooltipEl.style.top = `${top}px`;
+      });
+
+      rect.addEventListener("mouseleave", () => {
+        if (tooltipEl) tooltipEl.style.display = "none";
+      });
+
+      rect.addEventListener("click", () => {
+        const tidx = Number(rect.dataset.tidx);
+        const pt = timelinePts[tidx];
+        if (!pt) return;
+        analyticsHighlightStep = pt.stepIndex;
+        if (stepMap.has(pt.stepIndex)) {
+          analyticsExpandedStep = pt.stepIndex;
+          analyticsSubTab = "steps";
+          syncModal();
+          dlg.querySelector(`.step-row[data-step="${pt.stepIndex}"]`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } else {
+          syncModal();
+          showToast(`Bước #${pt.stepIndex} nằm trước 80 bước gần nhất trong tab Từng bước`, true);
+        }
+      });
+    });
+
+    dlg.querySelectorAll<HTMLElement>("[data-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const act = btn.dataset.action;
+        try {
+          if (act === "modal-send-compact" && btn.dataset.handle) {
+            await invoke("send_orca_tab_command", {
+              terminalHandle: btn.dataset.handle,
+              commandText: "/compact",
+              orcaEnv: btn.dataset.env || null,
+            });
+            showToast("Đã gửi /compact tới tab ORCA", true);
+          } else if (act === "copy-compact-cmd") {
+            await copyToClipboard("/compact", "lệnh /compact");
+          } else if (act === "copy-handoff-prompt") {
+            const p = buildHandoffPrompt(
+              btn.dataset.title || r.title,
+              Number(btn.dataset.ctx || 0),
+              Number(btn.dataset.compactions || 0)
+            );
+            await copyToClipboard(p, "prompt bàn giao sang phiên mới");
+          } else if (act === "open-new-session-orca") {
+            const accId = state?.activeAccountId || state?.accounts[0]?.id;
+            if (!accId) {
+              showToast("Chưa có tài khoản Active để mở phiên mới");
+              return;
+            }
+            state = await invoke<DashboardState>("orca_open_new_tab", { accountId: accId });
+            modalOpen = false;
+            syncModal();
+            showToast("Đã mở tab phiên mới trên ORCA", true);
+            render();
+          }
+        } catch (err) {
+          showToast(String(err));
+        }
       });
     });
   }
@@ -2720,6 +3437,28 @@ function syncModal() {
       render();
     } catch (err) {
       showToast(String(err));
+    } finally {
+      modalBusy = false;
+      syncModal();
+    }
+  });
+
+  document.getElementById("modal-save-ca-retry-btn")?.addEventListener("click", async () => {
+    const caPath = (document.getElementById("modal-custom-ca-input") as HTMLInputElement | null)?.value.trim() || "";
+    modalBusy = true;
+    modalCodeError = "";
+    syncModal();
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { customCaCertPath: caPath },
+      });
+      const flowRes = await invoke<SignInFlowState>("start_google_sign_in");
+      if (!(signInState.active && signInState.authUrl && !flowRes.authUrl)) {
+        signInState = flowRes;
+      }
+      showToast(caPath ? "Đã lưu chứng chỉ CA & mở lại đăng nhập" : "Đã thử lại với bộ CA chuẩn", true);
+    } catch (err) {
+      modalCodeError = String(err);
     } finally {
       modalBusy = false;
       syncModal();
@@ -3008,7 +3747,11 @@ function bindEvents() {
           case "open-external-url":
             if (el.dataset.url) {
               await invoke("open_auth_url", { url: el.dataset.url });
-              showToast("Đã mở trang xác minh Google trên trình duyệt", true);
+              const isGoogle = /^https:\/\/(?:accounts|developers|support)\.google\.com\//i.test(el.dataset.url);
+              showToast(
+                isGoogle ? "Đã mở trang xác minh Google trên trình duyệt" : "Đã mở liên kết trên trình duyệt",
+                true,
+              );
             }
             break;
           case "open-orca-quick":
@@ -3217,19 +3960,44 @@ function bindEvents() {
               (document.getElementById("eink-target-input") as HTMLInputElement | null)?.value.trim() ||
               einkTargetQuery.trim();
             if (!val) {
-              showToast("Hãy nhập mã thiết bị hoặc MAC (VD: DIY-2_13C-2ABF)");
+              showToast("Hãy nhập mã thiết bị hoặc MAC (VD: DIY-2_13C-2ABF hoặc 18BC5A7C2ABF)");
               break;
             }
-            einkTargetQuery = val;
-            state = await invoke<DashboardState>("update_settings", {
-              patch: {
-                einkDeviceId: "",
-                einkDeviceName: val,
-                einkEnabled: true,
-              },
-            });
-            showToast(`Đã lưu mã thiết bị ${val} — bấm Đẩy ngay lên E-Ink để kết nối`, true);
+            const hexOnly = val.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
+            const isFullMac = /^[0-9A-Fa-f:-]+$/.test(val) && hexOnly.length === 12 && hexOnly !== "000000000000";
+            if (isFullMac) {
+              const formattedMac = hexOnly.match(/.{2}/g)?.join(":") || hexOnly;
+              const fallbackName =
+                state?.settings.einkDeviceName?.trim() &&
+                !/^[0-9A-Fa-f:-]{12,17}$/.test(state.settings.einkDeviceName.trim())
+                  ? state.settings.einkDeviceName.trim()
+                  : `DIY-2_13C-${hexOnly.slice(-4)}`;
+              einkTargetQuery = fallbackName;
+              state = await invoke<DashboardState>("update_settings", {
+                patch: {
+                  einkDeviceId: formattedMac,
+                  einkDeviceName: fallbackName,
+                  einkEnabled: true,
+                },
+              });
+              showToast(`Đã lưu MAC ${formattedMac} (${fallbackName}) — bấm Đẩy ngay lên E-Ink để kết nối`, true);
+            } else {
+              einkTargetQuery = val;
+              state = await invoke<DashboardState>("update_settings", {
+                patch: {
+                  einkDeviceId: "",
+                  einkDeviceName: val,
+                  einkEnabled: true,
+                },
+              });
+              showToast(`Đã lưu mã thiết bị ${val} — bấm Đẩy ngay lên E-Ink để kết nối`, true);
+            }
             render();
+            break;
+          }
+          case "eink-open-web-bridge": {
+            await invoke<string>("eink_open_web_bridge_cmd");
+            showToast("Đã mở cầu nối Chrome/Edge (Web BLE) — chọn DIY-2_13C trên trình duyệt để đẩy & lưu MAC về zSD", true);
             break;
           }
           case "toggle-eink-show-all-ble":
@@ -3297,6 +4065,39 @@ function bindEvents() {
               showToast(`Đã copy ${el.dataset.label || ""}`, true);
             }
             break;
+          case "copy-compact-cmd":
+            await copyToClipboard("/compact", "lệnh /compact");
+            break;
+          case "copy-handoff-prompt": {
+            const prompt = buildHandoffPrompt(
+              el.dataset.title || "phiên làm việc",
+              Number(el.dataset.ctx || 0),
+              Number(el.dataset.compactions || 0)
+            );
+            await copyToClipboard(prompt, "prompt bàn giao sang phiên mới");
+            break;
+          }
+          case "dismiss-ctx-alert":
+            if (el.dataset.key) {
+              dismissedContextAlerts.add(el.dataset.key);
+              render();
+            }
+            break;
+          case "go-tokens-tab":
+            activeTab = "tokens";
+            render();
+            break;
+          case "open-new-session-orca": {
+            const accId = state?.activeAccountId || state?.accounts[0]?.id;
+            if (!accId) {
+              showToast("Chưa có tài khoản Active để mở phiên mới");
+              break;
+            }
+            state = await invoke<DashboardState>("orca_open_new_tab", { accountId: accId });
+            showToast("Đã mở tab phiên mới trên ORCA", true);
+            render();
+            break;
+          }
           case "install-mcp":
             state = await invoke<DashboardState>("install_zsd_mcp_cmd");
             showToast("Đã cài đặt zSD MCP Server", true);
@@ -3471,6 +4272,20 @@ function bindEvents() {
       });
       await refreshEinkPreview();
       showToast("Đã lưu chữ chân trang E-Ink", true);
+      render();
+    } catch (err) {
+      showToast(String(err));
+    }
+  });
+
+  document.getElementById("save-custom-ca-btn")?.addEventListener("click", async () => {
+    const caPath = (document.getElementById("custom-ca-input") as HTMLInputElement | null)?.value.trim() || "";
+    try {
+      state = await invoke<DashboardState>("update_settings", {
+        patch: { customCaCertPath: caPath },
+      });
+      const caStatus = await invoke<string>("get_tls_ca_status");
+      showToast(caPath ? `Đã lưu chứng chỉ CA · ${caStatus}` : `Đã dùng bộ CA chuẩn · ${caStatus}`, true);
       render();
     } catch (err) {
       showToast(String(err));

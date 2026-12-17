@@ -409,6 +409,10 @@ fn preview_looks_like_agy(preview: &str) -> bool {
         || low.contains("antigravity")
         || low.contains("agy ")
         || low.contains("claude / 3p")
+        || low.contains("auto mode:")
+        || low.contains("shift+tab to cycle")
+        || low.contains("orchestrator (")
+        || low.contains("gemini 4 ")
 }
 
 fn pick_active_antigravity_terminal_with_agents(
@@ -1078,6 +1082,21 @@ mod tests {
         let chosen = pick_active_antigravity_terminal(sample).expect("must pick via agy preview");
         assert_eq!(chosen.handle, "t_agy_win");
         assert_eq!(chosen.title, "zSD");
+    }
+
+    #[test]
+    fn picks_antigravity_terminal_via_default_agy_footer_preview() {
+        let sample = r#"{
+            "ok": true,
+            "result": {
+                "terminals": [
+                    { "handle": "t_sh", "title": "", "worktreePath": "/tmp/zSD", "connected": true, "writable": true, "lastOutputAt": 500, "preview": "zsh %" },
+                    { "handle": "t_agy_def", "title": "", "worktreePath": "/tmp/zSD", "connected": true, "writable": true, "lastOutputAt": 300, "preview": "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\nOrchestrator (Neon)" }
+                ]
+            }
+        }"#;
+        let chosen = pick_active_antigravity_terminal(sample).expect("must pick via default agy footer");
+        assert_eq!(chosen.handle, "t_agy_def");
     }
 
     #[test]

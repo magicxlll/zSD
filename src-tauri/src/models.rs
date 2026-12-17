@@ -105,6 +105,8 @@ pub struct SessionStat {
     pub title: String,
     #[serde(default)]
     pub source: String, // "claude-code" | "agy-cli"
+    #[serde(default)]
+    pub workspace: String,
     pub last_modified: String,
     pub step_count: i64,
     pub is_busy: bool,
@@ -119,9 +121,29 @@ pub struct SessionStat {
     #[serde(default)]
     pub current_context: u64,
     #[serde(default)]
+    pub peak_context: u64,
+    #[serde(default)]
+    pub context_window_limit: u64,
+    #[serde(default)]
+    pub context_compact_at: u64,
+    #[serde(default)]
+    pub context_new_session_at: u64,
+    #[serde(default)]
+    pub context_window_pct: f64,
+    #[serde(default)]
+    pub compaction_count: u32,
+    #[serde(default)]
+    pub recent_cache_pct: f64,
+    #[serde(default)]
     pub optimum_score: u8,
     #[serde(default)]
     pub optimum_state: String,
+    #[serde(default)]
+    pub recommended_action: String, // "wait" | "continue" | "compact" | "new_session"
+    #[serde(default)]
+    pub action_reason: String,
+    #[serde(default)]
+    pub context_sparkline: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -231,6 +253,8 @@ pub struct AppSettings {
     pub eink_footer_text: String,
     #[serde(default = "default_eink_layout")]
     pub eink_layout: String, // "portrait_calendar" | "landscape_dashboard"
+    #[serde(default)]
+    pub custom_ca_cert_path: String,
 }
 
 impl Default for AppSettings {
@@ -265,6 +289,7 @@ impl Default for AppSettings {
             eink_use_flash_slot: false,
             eink_footer_text: String::new(),
             eink_layout: "portrait_calendar".to_string(),
+            custom_ca_cert_path: String::new(),
         }
     }
 }

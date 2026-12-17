@@ -1,6 +1,6 @@
 [package]
 name = "zsd"
-version = "0.2.3"
+version = "0.2.5"
 description = "zSD — Lightweight multi-account quota and token monitor for Google Antigravity CLI, Claude Code, and ORCA"
 authors = ["vietph"]
 edition = "2021"
@@ -21,13 +21,29 @@ hex = "0.4"
 notify = "6"
 dirs = "5"
 chrono = { version = "0.4", features = ["clock"] }
-btleplug = "0.11"
 uuid = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+webpki-root-certs = "1"
+rustls-native-certs = "0.8"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+btleplug = "0.11"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Security_Credentials", "Win32_Foundation"] }
+windows = { version = "0.61", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_Security_Cryptography",
+] }
+windows-future = "0.2.0"
 
 [profile.release]
 panic = "abort"

@@ -1,0 +1,11 @@
+# Bài học Kinh nghiệm & RCA — zSD (`zsd`)
+
+> Các bài học được thu hoạch tự động sang `$HOME/.zapp-brain/05-Apps-Knowledge/zsd/zsd-LESSONS.md`. Mục gắn `[GLOBAL:<category>]` sẽ tự động thăng hạng sang kho chung `04-Lessons-Learned/`.
+
+1. **Tắt zSD StatusLine phải giữ nguyên hook `"title"` của ORCA và hỗ trợ preview mặc định `agy` CLI:** Khi bật `orcaStatuslineEnabled`, `zSD` ghi khóa `"statusLine"` vào `$HOME/.gemini/antigravity-cli/settings.json` làm ẩn thông tin model/tips mặc định của `agy`. Khi khôi phục mặc định chỉ xóa đúng khóa `"statusLine"` (giữ nguyên `"title"` hook trạng thái tab của ORCA), đặt `orcaStatuslineEnabled: false` và bổ sung nhận diện `"auto mode:"`, `"shift+tab to cycle"`, `"orchestrator ("` trong `preview_looks_like_agy` (`src-tauri/src/orca.rs`) để điều khiển tab ORCA vẫn hoạt động chính xác.
+
+2. **Đọc đúng bước sau `CHECKPOINT` / compaction trong transcript AGY & Claude Code:** Trong `transcript.jsonl` của AGY CLI, bản ghi `CHECKPOINT` tự mang lượng token input đầy của ngữ cảnh cũ (~514K–518K), còn bước `PLANNER_RESPONSE` kế tiếp mới sụt xuống ~43K–48K với `cache_read_tokens = 0` trong 1 lượt đầu tiên. Vì vậy `compute_optimum_score_for_model` đánh dấu cờ `pending_compaction` cho bước kế sau khi giảm token, không lấy `max(last, prev)` làm `current_context` ngay sau nén, và không tính nhầm bước vừa nén là sự cố mất cache.
+
+3. **OTA GitHub Releases so sánh semver `latest > current` chặt chẽ `[GLOBAL:git]`:** Hàm `is_newer_version` trong hệ sinh thái OTA kiểm tra `latest > current`. Nếu máy dev đã cài sẵn bản dựng cục bộ mang số phiên bản WIP (ví dụ `0.2.4`), mọi bản phát hành tag `v0.2.4` sẽ không hiện thông báo cập nhật trên máy đó; trước khi gắn tag GitHub Release bắt buộc bump đồng bộ lên số patch tiếp theo (`v0.2.5`) trên cả `package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock` và `tauri.conf.json`.
+
+4. **Gộp Root CA hệ thống + WebPKI + CA công ty cho headless `agy /usage`:** Trong môi trường proxy TLS nội bộ, `agy` CLI chạy headless cần biến môi trường chứng chỉ đầy đủ. Module `tls_certs.rs` hợp nhất `webpki-root-certs`, `rustls-native-certs` và chứng chỉ `.pem`/`.crt`/`.cer` tuỳ chỉnh thành `zsd-ca-bundle.pem` cục bộ có cache an toàn.

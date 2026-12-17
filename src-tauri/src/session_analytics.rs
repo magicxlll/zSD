@@ -1,6 +1,6 @@
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::credentials::{claude_cli_dir, gemini_cli_dir};
 use crate::telemetry::format_model_display_name;
 
+#[allow(dead_code)]
 pub const CTX_WARN: u64 = 150_000;
 pub const CTX_CRIT: u64 = 200_000;
 pub const USD_TO_VND: f64 = 25_500.0;
@@ -28,6 +29,38 @@ pub struct CostBreakdown {
     pub cache_saved: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ModelContextProfile {
+    pub context_window: u64,
+    pub auto_compact_at: u64,
+    pub compact_at: u64,
+    pub new_session_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionEvent {
+    pub step_index: usize,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub reduction_pct: f64,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextTimelinePoint {
+    pub step_index: usize,
+    pub total_input_tokens: u64,
+    pub cached_tokens: u64,
+    pub uncached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub window_pct: f64,
+    pub cache_hit_pct: f64,
+    pub is_compaction: bool,
+    pub is_cache_reset: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OptimumSummary {
@@ -36,6 +69,34 @@ pub struct OptimumSummary {
     pub score: u8,
     pub current_context: u64,
     pub ctx_pct: f64,
+    #[serde(default)]
+    pub window_pct: f64,
+    #[serde(default)]
+    pub recommended_action: String, // "wait" | "continue" | "compact" | "new_session"
+    #[serde(default)]
+    pub action_title: String,
+    #[serde(default)]
+    pub action_guide: String,
+    #[serde(default)]
+    pub context_window_limit: u64,
+    #[serde(default)]
+    pub auto_compact_at: u64,
+    #[serde(default)]
+    pub ctx_compact_threshold: u64,
+    #[serde(default)]
+    pub ctx_new_session_threshold: u64,
+    #[serde(default)]
+    pub compaction_count: u32,
+    #[serde(default)]
+    pub avg_ctx_growth_per_step: i64,
+    #[serde(default)]
+    pub est_steps_to_compact: Option<u32>,
+    #[serde(default)]
+    pub est_steps_to_new_session: Option<u32>,
+    #[serde(default)]
+    pub est_steps_to_auto_compact: Option<u32>,
+    #[serde(default)]
+    pub cache_reset_step: Option<usize>,
     pub marginal_cost: f64,
     pub mean_cost: f64,
     pub recent_cache_pct: f64,
@@ -77,6 +138,8 @@ pub struct SessionStepPoint {
     pub total_cost: f64,
     pub cache_saved: f64,
     pub tools: Vec<String>,
+    #[serde(default)]
+    pub is_explicit_compaction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +183,20 @@ pub struct SessionAnalyticsReport {
     pub peak_context: u64,
     pub current_context: u64,
     pub ctx_crit: u64,
+    #[serde(default)]
+    pub context_window_limit: u64,
+    #[serde(default)]
+    pub auto_compact_at: u64,
+    #[serde(default)]
+    pub ctx_compact_threshold: u64,
+    #[serde(default)]
+    pub ctx_new_session_threshold: u64,
+    #[serde(default)]
+    pub compaction_count: u32,
+    #[serde(default)]
+    pub compactions: Vec<CompactionEvent>,
+    #[serde(default)]
+    pub context_timeline: Vec<ContextTimelinePoint>,
     pub total_cost: f64,
     pub input_cost: f64,
     pub cache_cost: f64,
@@ -227,36 +304,323 @@ fn fmt_usd_short(v: f64) -> String {
     }
 }
 
+pub fn get_model_context_profile(model: &str, source: &str) -> ModelContextProfile {
+    let low = model.trim().to_ascii_lowercase();
+    if low.contains("1m") || low.contains("gemini") {
+        return ModelContextProfile {
+            context_window: 1_000_000,
+            auto_compact_at: 500_000,
+            compact_at: 150_000,
+            new_session_at: 300_000,
+        };
+    }
+    if low.contains("claude")
+        || low.contains("opus")
+        || low.contains("sonnet")
+        || low.contains("haiku")
+        || low.contains("fable")
+    {
+        return ModelContextProfile {
+            context_window: 200_000,
+            auto_compact_at: 170_000,
+            compact_at: 110_000,
+            new_session_at: 155_000,
+        };
+    }
+    if low.contains("gpt-5") || low.contains("o3") || low.contains("o1") {
+        return ModelContextProfile {
+            context_window: 256_000,
+            auto_compact_at: 200_000,
+            compact_at: 120_000,
+            new_session_at: 180_000,
+        };
+    }
+    if low.contains("gpt-4o") || low.contains("deepseek") {
+        return ModelContextProfile {
+            context_window: 128_000,
+            auto_compact_at: 105_000,
+            compact_at: 70_000,
+            new_session_at: 100_000,
+        };
+    }
+    if source == "claude-code" {
+        return ModelContextProfile {
+            context_window: 200_000,
+            auto_compact_at: 170_000,
+            compact_at: 110_000,
+            new_session_at: 155_000,
+        };
+    }
+    if source == "agy-cli" || source == "agy-ide" {
+        return ModelContextProfile {
+            context_window: 1_000_000,
+            auto_compact_at: 500_000,
+            compact_at: 150_000,
+            new_session_at: 300_000,
+        };
+    }
+    ModelContextProfile {
+        context_window: 200_000,
+        auto_compact_at: 170_000,
+        compact_at: 110_000,
+        new_session_at: 155_000,
+    }
+}
+
+fn detect_compaction_positions(token_steps: &[SessionStepPoint]) -> Vec<(usize, CompactionEvent)> {
+    let mut out = Vec::new();
+    for i in 1..token_steps.len() {
+        let prev = token_steps[i - 1].total_input_tokens;
+        let curr = token_steps[i].total_input_tokens;
+        if prev == 0 || curr >= prev {
+            continue;
+        }
+        let explicit = token_steps[i].is_explicit_compaction;
+        let heuristic_drop = prev >= 60_000
+            && (prev - curr) >= 30_000
+            && (curr as f64) <= (prev as f64) * 0.62
+            && token_steps
+                .get(i + 1)
+                .map(|next| (next.total_input_tokens as f64) < (prev as f64) * 0.85)
+                .unwrap_or(true);
+        if explicit || heuristic_drop {
+            let reduction_pct =
+                (((prev.saturating_sub(curr)) as f64 / prev.max(1) as f64) * 1000.0).round()
+                    / 10.0;
+            out.push((
+                i,
+                CompactionEvent {
+                    step_index: token_steps[i].step_index,
+                    before_tokens: prev,
+                    after_tokens: curr,
+                    reduction_pct,
+                    explicit,
+                },
+            ));
+        }
+    }
+    out
+}
+
+pub fn detect_compactions(token_steps: &[SessionStepPoint]) -> Vec<CompactionEvent> {
+    detect_compaction_positions(token_steps)
+        .into_iter()
+        .map(|(_, ev)| ev)
+        .collect()
+}
+
+fn select_downsampled_indices(
+    token_steps: &[SessionStepPoint],
+    compact_positions: &HashSet<usize>,
+    max_points: usize,
+) -> Vec<usize> {
+    let n = token_steps.len();
+    if n == 0 || max_points == 0 {
+        return Vec::new();
+    }
+    if n <= max_points {
+        return (0..n).collect();
+    }
+    if max_points == 1 {
+        return vec![n - 1];
+    }
+
+    let mut mandatory = BTreeSet::new();
+    mandatory.insert(0);
+    mandatory.insert(n - 1);
+
+    for &idx in compact_positions {
+        if idx < n {
+            mandatory.insert(idx);
+            if idx > 0 {
+                mandatory.insert(idx - 1);
+            }
+        }
+    }
+
+    if let Some((peak_idx, _)) = token_steps
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.total_input_tokens)
+    {
+        mandatory.insert(peak_idx);
+    }
+
+    let mut reset_budget = 6usize;
+    for (idx, s) in token_steps.iter().enumerate() {
+        if reset_budget == 0 || mandatory.len() >= max_points {
+            break;
+        }
+        if !compact_positions.contains(&idx)
+            && s.total_input_tokens > 30_000
+            && s.cache_hit_pct < 20.0
+        {
+            mandatory.insert(idx);
+            reset_budget -= 1;
+        }
+    }
+
+    let remaining = max_points.saturating_sub(mandatory.len());
+    if remaining > 0 {
+        for b in 0..remaining {
+            let start = (b * n) / remaining;
+            let end = (((b + 1) * n) / remaining).min(n).max(start + 1);
+            if let Some((best_idx, _)) = token_steps[start..end]
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, s)| s.total_input_tokens)
+            {
+                mandatory.insert(start + best_idx);
+            }
+        }
+    }
+
+    let chosen: Vec<usize> = mandatory.into_iter().collect();
+    if chosen.len() > max_points {
+        let mut thinned = Vec::with_capacity(max_points);
+        for k in 0..max_points {
+            let pos = (k * (chosen.len() - 1)) / (max_points - 1);
+            thinned.push(chosen[pos]);
+        }
+        thinned.dedup();
+        return thinned;
+    }
+    chosen
+}
+
+pub fn build_context_timeline(
+    token_steps: &[SessionStepPoint],
+    _compactions: &[CompactionEvent],
+    context_window: u64,
+    max_points: usize,
+) -> Vec<ContextTimelinePoint> {
+    let compact_positions: HashSet<usize> = detect_compaction_positions(token_steps)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    let indices = select_downsampled_indices(token_steps, &compact_positions, max_points);
+    let win_denom = context_window.max(1) as f64;
+    indices
+        .into_iter()
+        .map(|idx| {
+            let s = &token_steps[idx];
+            let is_compaction = compact_positions.contains(&idx);
+            let is_cache_reset =
+                !is_compaction && s.total_input_tokens > 30_000 && s.cache_hit_pct < 20.0;
+            let wp = ((s.total_input_tokens as f64 / win_denom) * 1000.0).round() / 10.0;
+            ContextTimelinePoint {
+                step_index: s.step_index,
+                total_input_tokens: s.total_input_tokens,
+                cached_tokens: s.cached_tokens,
+                uncached_input_tokens: s.uncached_input_tokens,
+                output_tokens: s.output_tokens,
+                window_pct: wp,
+                cache_hit_pct: s.cache_hit_pct,
+                is_compaction,
+                is_cache_reset,
+            }
+        })
+        .collect()
+}
+
+pub fn build_context_sparkline(
+    token_steps: &[SessionStepPoint],
+    _compactions: &[CompactionEvent],
+    max_points: usize,
+) -> Vec<u64> {
+    let compact_positions: HashSet<usize> = detect_compaction_positions(token_steps)
+        .into_iter()
+        .map(|(idx, _)| idx)
+        .collect();
+    select_downsampled_indices(token_steps, &compact_positions, max_points)
+        .into_iter()
+        .map(|idx| token_steps[idx].total_input_tokens)
+        .collect()
+}
+
+fn estimate_steps_until(current: u64, threshold: u64, growth_per_step: i64) -> Option<u32> {
+    if current >= threshold || growth_per_step <= 0 {
+        return None;
+    }
+    let steps = ((threshold - current) as f64 / growth_per_step as f64).ceil();
+    if steps.is_finite() && steps >= 1.0 {
+        Some(steps.min(9_999.0) as u32)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_optimum_score(
     token_steps: &[SessionStepPoint],
     peak_ctx: u64,
     overall_cache_pct: f64,
     user_turns: usize,
 ) -> OptimumSummary {
+    compute_optimum_score_for_model(token_steps, peak_ctx, overall_cache_pct, user_turns, "", "")
+}
+
+pub fn compute_optimum_score_for_model(
+    token_steps: &[SessionStepPoint],
+    peak_ctx: u64,
+    overall_cache_pct: f64,
+    user_turns: usize,
+    model: &str,
+    source: &str,
+) -> OptimumSummary {
+    let profile = get_model_context_profile(model, source);
+    let compaction_positions = detect_compaction_positions(token_steps);
+    let compactions: Vec<CompactionEvent> = compaction_positions.iter().map(|(_, ev)| ev.clone()).collect();
+    let last_compact_pos = compaction_positions.last().map(|(idx, _)| *idx);
+    let compaction_count = compactions.len() as u32;
+
     let n = token_steps.len();
-    let c_curr = if n >= 2 {
-        token_steps[n - 1]
-            .total_input_tokens
-            .max(token_steps[n - 2].total_input_tokens)
+    let c_curr = if n == 0 {
+        peak_ctx
     } else if n == 1 {
         token_steps[0].total_input_tokens
     } else {
-        peak_ctx
+        let last = token_steps[n - 1].total_input_tokens;
+        let prev = token_steps[n - 2].total_input_tokens;
+        let last_is_compact =
+            last_compact_pos == Some(n - 1) || token_steps[n - 1].is_explicit_compaction;
+        if last_is_compact {
+            last
+        } else if last < 5_000 && prev > 30_000 {
+            prev
+        } else {
+            last
+        }
     };
 
     let total_cost: f64 = token_steps.iter().map(|s| s.total_cost).sum();
     let mean_cost = if n > 0 { total_cost / n as f64 } else { 0.0 };
-    let w = if n > 0 { ((n as f64) / 4.0).round().max(3.0) as usize } else { 1 };
-    let recent_slice = &token_steps[n.saturating_sub(w)..];
+    let w = if n > 0 {
+        ((n as f64) / 4.0).round().clamp(3.0, 12.0) as usize
+    } else {
+        1
+    };
+    let marginal_start = if let Some(lc) = last_compact_pos {
+        if lc + 1 < n {
+            n.saturating_sub(w).max(lc + 1)
+        } else {
+            lc
+        }
+    } else {
+        n.saturating_sub(w)
+    };
+    let recent_slice = &token_steps[marginal_start..];
     let marginal = if !recent_slice.is_empty() {
         recent_slice.iter().map(|s| s.total_cost).sum::<f64>() / recent_slice.len() as f64
     } else {
         0.0
     };
-    let ctx_basis = c_curr.max(peak_ctx);
-    let ctx_pct = (ctx_basis as f64 / CTX_CRIT as f64) * 100.0;
 
-    if n < 4 || (n < 6 && c_curr < 50_000) {
+    let ctx_pct = ((c_curr as f64 / profile.new_session_at.max(1) as f64) * 1000.0).round() / 10.0;
+    let window_pct =
+        ((c_curr as f64 / profile.context_window.max(1) as f64) * 1000.0).round() / 10.0;
+
+    if n < 4 && c_curr < profile.compact_at / 3 && compactions.is_empty() {
         let turn_txt = if user_turns > 0 {
             format!(" ({user_turns} lượt hỏi)")
         } else {
@@ -267,7 +631,25 @@ pub fn compute_optimum_score(
             label: "Mới bắt đầu".to_string(),
             score: 100,
             current_context: c_curr,
-            ctx_pct: (ctx_pct * 10.0).round() / 10.0,
+            ctx_pct,
+            window_pct,
+            recommended_action: "wait".to_string(),
+            action_title: "Mới bắt đầu".to_string(),
+            action_guide: format!(
+                "Ngữ cảnh còn rất nhẹ ({} / {} window) — cứ tiếp tục làm việc bình thường.",
+                fmt_tok_short(c_curr),
+                fmt_tok_short(profile.context_window)
+            ),
+            context_window_limit: profile.context_window,
+            auto_compact_at: profile.auto_compact_at,
+            ctx_compact_threshold: profile.compact_at,
+            ctx_new_session_threshold: profile.new_session_at,
+            compaction_count: 0,
+            avg_ctx_growth_per_step: 0,
+            est_steps_to_compact: None,
+            est_steps_to_new_session: None,
+            est_steps_to_auto_compact: None,
+            cache_reset_step: None,
             marginal_cost: marginal,
             mean_cost,
             recent_cache_pct: (overall_cache_pct * 10.0).round() / 10.0,
@@ -279,22 +661,70 @@ pub fn compute_optimum_score(
         };
     }
 
-    let w_ser = w.min(n).max(3).min(n);
-    let start_idx = n.saturating_sub(w_ser).max(usize::from(n > 1));
-    let recent = &token_steps[start_idx..];
-    let sum_in: u64 = recent.iter().map(|s| s.total_input_tokens).sum();
-    let sum_cached: u64 = recent.iter().map(|s| s.cached_tokens).sum();
-    let sum_uncached: u64 = recent.iter().map(|s| s.uncached_input_tokens).sum();
-    let r_cache = if sum_in > 0 {
-        (sum_cached as f64 / sum_in as f64).clamp(0.0, 1.0)
+    let epoch_start = last_compact_pos.unwrap_or(0);
+    let epoch_steps = &token_steps[epoch_start..];
+    let avg_ctx_growth_per_step = if epoch_steps.len() >= 2 {
+        let tail_len = epoch_steps.len().min(13);
+        let tail = &epoch_steps[epoch_steps.len() - tail_len..];
+        let first_v = tail.first().map(|s| s.total_input_tokens).unwrap_or(0) as i64;
+        let last_v = tail.last().map(|s| s.total_input_tokens).unwrap_or(0) as i64;
+        (last_v - first_v) / (tail.len().saturating_sub(1).max(1) as i64)
     } else {
-        (overall_cache_pct / 100.0).clamp(0.0, 1.0)
+        0
     };
-    let delta_u = sum_uncached as f64 / recent.len().max(1) as f64;
+
+    let est_steps_to_compact =
+        estimate_steps_until(c_curr, profile.compact_at, avg_ctx_growth_per_step);
+    let est_steps_to_new_session =
+        estimate_steps_until(c_curr, profile.new_session_at, avg_ctx_growth_per_step);
+    let est_steps_to_auto_compact =
+        estimate_steps_until(c_curr, profile.auto_compact_at, avg_ctx_growth_per_step);
+
+    let post_compact_start = last_compact_pos
+        .map(|p| p + 1)
+        .unwrap_or_else(|| usize::from(n > 1));
+    let (r_cache, delta_u) = if post_compact_start >= n {
+        ((overall_cache_pct / 100.0).clamp(0.0, 1.0), 0.0)
+    } else {
+        let w_ser = w.min(n).max(3).min(n);
+        let start_idx = n.saturating_sub(w_ser).max(post_compact_start);
+        let recent = &token_steps[start_idx..];
+        let sum_in: u64 = recent.iter().map(|s| s.total_input_tokens).sum();
+        let sum_cached: u64 = recent.iter().map(|s| s.cached_tokens).sum();
+        let sum_uncached: u64 = recent.iter().map(|s| s.uncached_input_tokens).sum();
+        let rc = if sum_in > 0 {
+            (sum_cached as f64 / sum_in as f64).clamp(0.0, 1.0)
+        } else {
+            (overall_cache_pct / 100.0).clamp(0.0, 1.0)
+        };
+        let du = sum_uncached as f64 / recent.len().max(1) as f64;
+        (rc, du)
+    };
     let recent_cache_pct = r_cache * 100.0;
 
-    let u = ((c_curr as f64 - 20_000.0) / (CTX_CRIT as f64 - 20_000.0)).clamp(0.0, 1.2);
-    let p_ctx = u.powf(1.7).clamp(0.0, 1.0);
+    let min_reset_idx = last_compact_pos.map(|p| p + 1).unwrap_or(0);
+    let mut cache_reset_step: Option<usize> = None;
+    let mut p_reset = 0.0f64;
+    for (age, (idx, s)) in token_steps.iter().enumerate().rev().take(3).enumerate() {
+        if idx < min_reset_idx {
+            break;
+        }
+        if s.total_input_tokens > 30_000
+            && (s.cached_tokens as f64) < 0.2 * (s.total_input_tokens as f64)
+        {
+            p_reset = match age {
+                0 => 1.0,
+                1 => 0.7,
+                _ => 0.4,
+            };
+            cache_reset_step = Some(s.step_index);
+            break;
+        }
+    }
+
+    let ctx_crit_eff = profile.new_session_at.max(50_000);
+    let u = ((c_curr as f64 - 20_000.0) / (ctx_crit_eff as f64 - 20_000.0)).clamp(0.0, 1.3);
+    let p_ctx = u.powf(1.65).clamp(0.0, 1.0);
     let p_miss = ((0.92 - r_cache) / 0.52).clamp(0.0, 1.0);
     let p_creep = ((delta_u - 4_000.0) / 36_000.0).clamp(0.0, 1.0);
     let s_ctx = if c_curr <= 25_000 {
@@ -303,58 +733,151 @@ pub fn compute_optimum_score(
         (c_curr as f64 / 50_000.0).clamp(0.2, 1.0)
     };
     let p_econ = s_ctx * (0.55 * p_miss + 0.45 * p_creep);
-    let p_depth = ((n as f64 - 30.0) / 120.0).clamp(0.0, 1.0);
-    let ratio = if mean_cost > 0.0 { marginal / mean_cost } else { 1.0 };
-    let p_cost = s_ctx * ((ratio - 1.3) / 1.2).clamp(0.0, 1.0);
-
-    let mut reset_step = 0usize;
-    let mut p_reset = 0.0f64;
-    for (age, s) in token_steps.iter().rev().take(3).enumerate() {
-        if s.total_input_tokens > 30_000 && (s.cached_tokens as f64) < 0.2 * (s.total_input_tokens as f64) {
-            p_reset = match age {
-                0 => 1.0,
-                1 => 0.7,
-                _ => 0.4,
-            };
-            reset_step = s.step_index;
-            break;
-        }
-    }
-    p_reset *= s_ctx;
-
-    let w_total = 0.38 * p_ctx + 0.22 * p_econ + 0.15 * p_cost + 0.12 * p_reset + 0.13 * p_depth;
-    let p_total = w_total.max(p_ctx.powf(1.15)).clamp(0.0, 1.0);
-    let score = (100.0 * (1.0 - p_total)).round().clamp(0.0, 100.0) as u8;
-
-    let (state, label) = if score >= 55 {
-        ("ok", "Tiếp tục")
-    } else if score >= 25 {
-        ("near", "Sắp tới hạn")
+    let p_depth = ((n as f64 - 30.0) / 140.0).clamp(0.0, 1.0);
+    let ratio = if mean_cost > 0.0 {
+        marginal / mean_cost
     } else {
-        ("new", "Nên tạo mới")
+        1.0
+    };
+    let p_cost = s_ctx * ((ratio - 1.3) / 1.2).clamp(0.0, 1.0);
+    let p_reset_weighted = p_reset * s_ctx;
+
+    let compact_scale =
+        0.5 + 0.5 * (c_curr as f64 / profile.compact_at.max(1) as f64).clamp(0.0, 1.0);
+    let p_compact = match compactions.len() {
+        0 => 0.0,
+        1 => 0.18 * compact_scale,
+        2 => 0.55 * compact_scale,
+        _ => 0.85,
+    };
+
+    let w_total = 0.34 * p_ctx
+        + 0.18 * p_econ
+        + 0.13 * p_cost
+        + 0.11 * p_reset_weighted
+        + 0.10 * p_depth
+        + 0.14 * p_compact;
+    let mut p_total = w_total.max(p_ctx.powf(1.15)).clamp(0.0, 1.0);
+
+    let need_new_session = compactions.len() >= 3
+        || (compactions.len() >= 2 && c_curr >= (profile.compact_at as f64 * 0.70) as u64)
+        || c_curr >= profile.new_session_at
+        || (c_curr >= (profile.compact_at as f64 * 0.85) as u64
+            && (cache_reset_step.is_some() || recent_cache_pct < 45.0))
+        || (compactions.len() >= 1 && c_curr >= (profile.compact_at as f64 * 1.15) as u64);
+
+    if need_new_session {
+        p_total = p_total.max(0.77);
+    }
+
+    let mut score = (100.0 * (1.0 - p_total)).round().clamp(0.0, 100.0) as u8;
+    if score < 25 {
+        p_total = p_total.max(0.76);
+        score = score.min(24);
+    }
+
+    let need_compact = !need_new_session
+        && score >= 25
+        && (c_curr >= profile.compact_at
+            || (c_curr >= (profile.compact_at as f64 * 0.80) as u64
+                && (est_steps_to_compact.is_some_and(|e| e <= 8)
+                    || recent_cache_pct < 70.0
+                    || ratio >= 1.6))
+            || score < 58);
+
+    if need_compact {
+        score = score.clamp(25, 64);
+    }
+    let _ = p_total;
+
+    let (recommended_action, state, label, action_title, action_guide) = if need_new_session
+        || score < 25
+    {
+        let guide = if compactions.len() >= 2 {
+            format!(
+                "Phiên đã nén {compaction_count} lần nên ngữ cảnh gốc đã bị tóm tắt nhiều tầng. Hãy copy prompt bàn giao sang phiên mới để model làm việc sạch, nhanh và chính xác hơn."
+            )
+        } else if cache_reset_step.is_some() || recent_cache_pct < 45.0 {
+            format!(
+                "Cache đã rớt còn {recent_cache_pct:.0}% ở mức ngữ cảnh {} — mở phiên mới giúp tái dựng prefix nhỏ và tiết kiệm token hơn giữ phiên cũ.",
+                fmt_tok_short(c_curr)
+            )
+        } else {
+            format!(
+                "Ngữ cảnh {} đã vượt ngưỡng hiệu quả {} (cửa sổ {}). Nén tiếp sẽ giữ lại nhiều nhiễu — nên copy prompt bàn giao và mở phiên mới.",
+                fmt_tok_short(c_curr),
+                fmt_tok_short(profile.new_session_at),
+                fmt_tok_short(profile.context_window)
+            )
+        };
+        (
+            "new_session",
+            "new",
+            "Đổi phiên",
+            "Nên đổi phiên mới",
+            guide,
+        )
+    } else if need_compact {
+        let guide = format!(
+            "Ngữ cảnh {} đang ở vùng vàng để /compact (giảm ~70–85% token lịch sử, giữ mạch việc và tránh chạm mốc tự nén {}). Chạy /compact ngay sau khi chốt xong bước hiện tại.",
+            fmt_tok_short(c_curr),
+            fmt_tok_short(profile.auto_compact_at)
+        );
+        (
+            "compact",
+            "near",
+            "Nên /compact",
+            "Nên chạy /compact",
+            guide,
+        )
+    } else {
+        let forecast = match est_steps_to_compact {
+            Some(steps_left) => format!(
+                " Ước tính còn ~{steps_left} bước nữa tới mốc nên /compact ({}).",
+                fmt_tok_short(profile.compact_at)
+            ),
+            None => String::new(),
+        };
+        let guide = format!(
+            "Ngữ cảnh {} ({:.1}% cửa sổ {}) và cache {:.0}% đang trong vùng tối ưu.{forecast}",
+            fmt_tok_short(c_curr),
+            window_pct,
+            fmt_tok_short(profile.context_window),
+            recent_cache_pct
+        );
+        (
+            "continue",
+            "ok",
+            "Tối ưu",
+            "Tiếp tục tối ưu",
+            guide,
+        )
     };
 
     let mut why = Vec::new();
-    if c_curr >= CTX_CRIT {
+    if c_curr >= profile.new_session_at {
         why.push(format!(
-            "Ngữ cảnh {} đã vượt ngưỡng {}",
+            "Ngữ cảnh {} vượt ngưỡng đổi phiên {}",
             fmt_tok_short(c_curr),
-            fmt_tok_short(CTX_CRIT)
+            fmt_tok_short(profile.new_session_at)
         ));
-    } else if c_curr >= CTX_WARN {
+    } else if c_curr >= profile.compact_at {
         why.push(format!(
-            "Ngữ cảnh {} ({:.0}% ngưỡng {}), sắp chạm trần",
+            "Ngữ cảnh {} chạm vùng /compact ({})",
             fmt_tok_short(c_curr),
-            ctx_pct,
-            fmt_tok_short(CTX_CRIT)
+            fmt_tok_short(profile.compact_at)
         ));
     } else {
         why.push(format!(
-            "Ngữ cảnh {} ({:.0}% ngưỡng {})",
+            "Ngữ cảnh {} ({:.1}% của {})",
             fmt_tok_short(c_curr),
-            ctx_pct,
-            fmt_tok_short(CTX_CRIT)
+            window_pct,
+            fmt_tok_short(profile.context_window)
         ));
+    }
+
+    if compaction_count > 0 {
+        why.push(format!("đã nén {compaction_count} lần"));
     }
 
     if delta_u >= 25_000.0 || (c_curr > 40_000 && recent_cache_pct < 65.0) {
@@ -374,7 +897,7 @@ pub fn compute_optimum_score(
         ));
     }
 
-    if p_reset > 0.0 {
+    if let Some(reset_step) = cache_reset_step {
         why.push(format!("vừa mất cache ở bước #{reset_step}"));
     }
     why.push(format!(
@@ -388,7 +911,21 @@ pub fn compute_optimum_score(
         label: label.to_string(),
         score,
         current_context: c_curr,
-        ctx_pct: (ctx_pct * 10.0).round() / 10.0,
+        ctx_pct,
+        window_pct,
+        recommended_action: recommended_action.to_string(),
+        action_title: action_title.to_string(),
+        action_guide,
+        context_window_limit: profile.context_window,
+        auto_compact_at: profile.auto_compact_at,
+        ctx_compact_threshold: profile.compact_at,
+        ctx_new_session_threshold: profile.new_session_at,
+        compaction_count,
+        avg_ctx_growth_per_step,
+        est_steps_to_compact,
+        est_steps_to_new_session,
+        est_steps_to_auto_compact,
+        cache_reset_step,
         marginal_cost: marginal,
         mean_cost,
         recent_cache_pct: (recent_cache_pct * 10.0).round() / 10.0,
@@ -626,6 +1163,7 @@ pub fn analyze_transcript_file(
     let mut tools_map: HashMap<String, usize> = HashMap::new();
     let mut models_map: HashMap<String, (usize, u64, u64, u64, f64)> = HashMap::new();
     let mut token_steps: Vec<SessionStepPoint> = Vec::new();
+    let mut pending_compaction = false;
 
     for (line_no, line_res) in reader.lines().enumerate() {
         let Ok(raw_line) = line_res else { continue };
@@ -654,6 +1192,10 @@ pub fn analyze_transcript_file(
 
         if source == "claude-code" {
             let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+            let is_compact_marker = subtype == "compact_boundary"
+                || val.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true)
+                || typ == "summary";
             if typ == "user" {
                 user_turns += 1;
                 if title.is_empty() {
@@ -667,6 +1209,9 @@ pub fn analyze_transcript_file(
                 }
             }
             let Some(msg) = val.get("message") else {
+                if is_compact_marker {
+                    pending_compaction = true;
+                }
                 continue;
             };
             if let Some(blocks) = msg.get("content").and_then(|c| c.as_array()) {
@@ -680,6 +1225,9 @@ pub fn analyze_transcript_file(
                 }
             }
             let Some(usage) = msg.get("usage") else {
+                if is_compact_marker {
+                    pending_compaction = true;
+                }
                 continue;
             };
             let model_raw = msg
@@ -688,6 +1236,9 @@ pub fn analyze_transcript_file(
                 .unwrap_or("")
                 .trim();
             if model_raw.is_empty() || model_raw == "<synthetic>" || model_raw == "unknown" {
+                if is_compact_marker {
+                    pending_compaction = true;
+                }
                 continue;
             }
             last_model = model_raw.to_string();
@@ -703,6 +1254,9 @@ pub fn analyze_transcript_file(
             let out_tok = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
             let total_in = uncached_in + cached_in;
             if total_in + out_tok == 0 {
+                if is_compact_marker {
+                    pending_compaction = true;
+                }
                 continue;
             }
             let delta_ctx = if prev_ctx > 0 {
@@ -710,6 +1264,20 @@ pub fn analyze_transcript_file(
             } else {
                 total_in as i64
             };
+            let is_explicit_compaction = if is_compact_marker && prev_ctx > 0 && total_in < prev_ctx {
+                true
+            } else if pending_compaction && prev_ctx > 0 && total_in < prev_ctx {
+                pending_compaction = false;
+                true
+            } else {
+                if !is_compact_marker {
+                    pending_compaction = false;
+                }
+                false
+            };
+            if is_compact_marker && !is_explicit_compaction {
+                pending_compaction = true;
+            }
             prev_ctx = total_in;
             peak_context = peak_context.max(total_in);
 
@@ -752,6 +1320,7 @@ pub fn analyze_transcript_file(
                 total_cost: cb.total_cost,
                 cache_saved: cb.cache_saved,
                 tools: Vec::new(),
+                is_explicit_compaction,
             });
             continue;
         }
@@ -763,6 +1332,8 @@ pub fn analyze_transcript_file(
             .map(|n| n as usize)
             .unwrap_or(line_no);
         let step_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let is_agy_compact_marker = step_type == "CHECKPOINT"
+            || step_type.to_ascii_uppercase().contains("COMPACT");
         let status = val.get("status").and_then(|v| v.as_str()).unwrap_or("");
         if status.eq_ignore_ascii_case("ERROR") || val.get("error").is_some_and(|e| !e.is_null()) {
             error_count += 1;
@@ -803,6 +1374,9 @@ pub fn analyze_transcript_file(
         let total_in = uncached_in + cached_in;
         let total_tok = total_in + out_tok;
         if total_tok == 0 {
+            if is_agy_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         }
 
@@ -816,6 +1390,15 @@ pub fn analyze_transcript_file(
             total_in as i64 - prev_ctx as i64
         } else {
             total_in as i64
+        };
+        let is_explicit_compaction = if pending_compaction && prev_ctx > 0 && total_in < prev_ctx {
+            pending_compaction = false;
+            true
+        } else {
+            if !is_agy_compact_marker {
+                pending_compaction = false;
+            }
+            false
         };
         prev_ctx = total_in;
         peak_context = peak_context.max(total_in);
@@ -859,7 +1442,11 @@ pub fn analyze_transcript_file(
             total_cost: cb.total_cost,
             cache_saved: cb.cache_saved,
             tools: tool_names,
+            is_explicit_compaction,
         });
+        if is_agy_compact_marker {
+            pending_compaction = true;
+        }
     }
 
     let total_in_all = total_uncached_in + total_cached_in;
@@ -909,8 +1496,27 @@ pub fn analyze_transcript_file(
     tools.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     tools.truncate(16);
 
-    let optimum = compute_optimum_score(&token_steps, peak_context, cache_hit_pct, user_turns);
+    let primary_raw_model = models
+        .first()
+        .map(|m| m.model.as_str())
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .unwrap_or(last_model.as_str());
+    let compactions = detect_compactions(&token_steps);
+    let optimum = compute_optimum_score_for_model(
+        &token_steps,
+        peak_context,
+        cache_hit_pct,
+        user_turns,
+        primary_raw_model,
+        source,
+    );
     let cost_trend = compute_cost_trend(&token_steps);
+    let context_timeline = build_context_timeline(
+        &token_steps,
+        &compactions,
+        optimum.context_window_limit,
+        140,
+    );
     let total_token_steps = token_steps.len();
 
     // Keep last 80 token steps for responsive chart IPC while preserving full totals/optimum/trend
@@ -953,7 +1559,14 @@ pub fn analyze_transcript_file(
         cache_hit_pct,
         peak_context,
         current_context: optimum.current_context,
-        ctx_crit: CTX_CRIT,
+        ctx_crit: optimum.ctx_new_session_threshold.max(CTX_CRIT),
+        context_window_limit: optimum.context_window_limit,
+        auto_compact_at: optimum.auto_compact_at,
+        ctx_compact_threshold: optimum.ctx_compact_threshold,
+        ctx_new_session_threshold: optimum.ctx_new_session_threshold,
+        compaction_count: compactions.len() as u32,
+        compactions,
+        context_timeline,
         total_cost,
         input_cost: total_in_cost,
         cache_cost: total_cache_cost,
@@ -1028,6 +1641,7 @@ mod tests {
                 total_cost: cb.total_cost,
                 cache_saved: cb.cache_saved,
                 tools: Vec::new(),
+                is_explicit_compaction: false,
             }
         };
 
@@ -1080,8 +1694,151 @@ mod tests {
         assert_eq!(report.tool_calls, 1);
         assert_eq!(report.peak_context, 55_000);
         assert_eq!(report.tools[0].name, "read_file");
-        assert!(report.total_cost > 0.0);
+        assert_eq!(report.total_cost > 0.0, true);
         assert!(report.cache_saved > 0.0);
         assert_eq!(report.duration_seconds, 25);
+        assert_eq!(report.context_window_limit, 1_000_000);
+        assert_eq!(report.context_timeline.len(), 2);
+    }
+
+    #[test]
+    fn selects_model_context_profiles_accurately() {
+        let gem = get_model_context_profile("gemini-4-neon-xhigh", "agy-cli");
+        assert_eq!(gem.context_window, 1_000_000);
+        assert_eq!(gem.compact_at, 150_000);
+        assert_eq!(gem.new_session_at, 300_000);
+
+        let cld = get_model_context_profile("claude-opus-5-5", "claude-code");
+        assert_eq!(cld.context_window, 200_000);
+        assert_eq!(cld.compact_at, 110_000);
+        assert_eq!(cld.new_session_at, 155_000);
+
+        let cld_1m = get_model_context_profile("claude-sonnet-4-6-1m", "claude-code");
+        assert_eq!(cld_1m.context_window, 1_000_000);
+    }
+
+    #[test]
+    fn detects_compaction_checkpoint_and_recommends_continue_compact_or_new() {
+        let mk = |idx: usize, uncached: u64, cached: u64, exp_compact: bool| SessionStepPoint {
+            step_index: idx,
+            model: "gemini-4-neon-xhigh".to_string(),
+            uncached_input_tokens: uncached,
+            cached_tokens: cached,
+            output_tokens: 400,
+            total_input_tokens: uncached + cached,
+            delta_context: 5_000,
+            cache_hit_pct: if uncached + cached > 0 {
+                (cached as f64 / (uncached + cached) as f64) * 100.0
+            } else {
+                0.0
+            },
+            total_cost: 0.05,
+            is_explicit_compaction: exp_compact,
+            ..Default::default()
+        };
+
+        // 165K on Gemini 1M -> recommend /compact
+        let compact_zone = vec![
+            mk(1, 10_000, 120_000, false),
+            mk(2, 8_000, 138_000, false),
+            mk(3, 6_000, 150_000, false),
+            mk(4, 5_000, 160_000, false),
+        ];
+        let opt_compact = compute_optimum_score_for_model(
+            &compact_zone,
+            165_000,
+            92.0,
+            4,
+            "gemini-4-neon-xhigh",
+            "agy-cli",
+        );
+        assert_eq!(opt_compact.recommended_action, "compact");
+        assert_eq!(opt_compact.current_context, 165_000);
+
+        // Post-compaction drop (518K -> 45K) -> must report 45K (not 518K!) & 1 compaction
+        let post_compact = vec![
+            mk(137, 8_000, 504_000, false),
+            mk(138, 6_300, 512_237, false),
+            mk(139, 45_202, 0, true),
+            mk(140, 2_000, 43_500, false),
+            mk(141, 2_500, 44_000, false),
+        ];
+        let comps = detect_compactions(&post_compact);
+        assert_eq!(comps.len(), 1);
+        assert_eq!(comps[0].step_index, 139);
+        assert!(comps[0].explicit);
+
+        let opt_post = compute_optimum_score_for_model(
+            &post_compact,
+            518_537,
+            90.0,
+            10,
+            "gemini-4-neon-xhigh",
+            "agy-cli",
+        );
+        assert_eq!(opt_post.current_context, 46_500);
+        assert_eq!(opt_post.compaction_count, 1);
+        assert_eq!(opt_post.recommended_action, "continue");
+        assert!(opt_post.cache_reset_step.is_none());
+
+        // Single-step auxiliary call dip (180K -> 4K -> 185K) must NOT trigger false compaction
+        let blip = vec![
+            mk(1, 5_000, 175_000, false),
+            mk(2, 4_000, 0, false),
+            mk(3, 5_000, 180_000, false),
+        ];
+        assert_eq!(detect_compactions(&blip).len(), 0);
+
+        // 3 compactions -> must recommend new_session
+        let triple_compact = vec![
+            mk(1, 10_000, 490_000, false),
+            mk(2, 45_000, 0, true),
+            mk(3, 10_000, 490_000, false),
+            mk(4, 43_000, 0, true),
+            mk(5, 10_000, 490_000, false),
+            mk(6, 48_000, 0, true),
+            mk(7, 5_000, 110_000, false),
+        ];
+        let opt_new = compute_optimum_score_for_model(
+            &triple_compact,
+            500_000,
+            85.0,
+            40,
+            "gemini-4-neon-xhigh",
+            "agy-cli",
+        );
+        assert_eq!(opt_new.compaction_count, 3);
+        assert_eq!(opt_new.recommended_action, "new_session");
+    }
+
+    #[test]
+    fn downsamples_timeline_while_preserving_compaction_peaks_and_drops() {
+        let mut steps = Vec::new();
+        for i in 0..200 {
+            let total_in = if i < 100 {
+                20_000 + i as u64 * 4_500
+            } else {
+                45_000 + (i - 100) as u64 * 2_000
+            };
+            steps.push(SessionStepPoint {
+                step_index: i,
+                total_input_tokens: total_in,
+                cached_tokens: if i == 100 { 0 } else { total_in.saturating_sub(2_000) },
+                uncached_input_tokens: 2_000,
+                is_explicit_compaction: i == 100,
+                cache_hit_pct: if i == 100 { 0.0 } else { 90.0 },
+                ..Default::default()
+            });
+        }
+        let comps = detect_compactions(&steps);
+        assert_eq!(comps.len(), 1);
+        let tl = build_context_timeline(&steps, &comps, 1_000_000, 40);
+        assert!(tl.len() <= 40);
+        assert!(tl.iter().any(|p| p.step_index == 99));
+        assert!(tl.iter().any(|p| p.step_index == 100 && p.is_compaction));
+        let spark = build_context_sparkline(&steps, &comps, 24);
+        assert!(spark.len() <= 24);
+        assert!(spark.contains(&steps[99].total_input_tokens));
+        assert!(spark.contains(&steps[100].total_input_tokens));
     }
 }

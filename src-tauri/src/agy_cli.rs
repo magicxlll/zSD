@@ -86,7 +86,7 @@ pub fn get_agy_version() -> Option<String> {
     }
 }
 
-pub fn run_agy_usage() -> QuotaSnapshot {
+pub fn run_agy_usage(custom_ca_path: Option<&str>) -> QuotaSnapshot {
     let ts = now_ms();
     let Some(bin) = find_agy_binary() else {
         return QuotaSnapshot {
@@ -107,6 +107,7 @@ pub fn run_agy_usage() -> QuotaSnapshot {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::tls_certs::apply_agy_tls_env(&mut cmd, custom_ca_path);
     configure_hidden_command(&mut cmd);
 
     let out = match cmd.output() {
@@ -267,9 +268,15 @@ pub fn is_allowed_google_url(url: &str) -> bool {
         || url.starts_with("https://support.google.com/")
 }
 
+pub fn is_allowed_external_url(url: &str) -> bool {
+    is_allowed_google_url(url)
+        || url.starts_with("https://elink-config.github.io")
+        || url.starts_with("http://127.0.0.1:")
+}
+
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
-    if !is_allowed_google_url(url) {
-        return Err("Refused non-Google OAuth URL".to_string());
+    if !is_allowed_external_url(url) {
+        return Err("Refused disallowed external URL".to_string());
     }
     #[cfg(target_os = "macos")]
     {
@@ -355,5 +362,15 @@ mod tests {
         assert!(is_allowed_google_url("https://support.google.com/accounts/answer/123"));
         assert!(!is_allowed_google_url("http://accounts.google.com/v3/signin/continue"));
         assert!(!is_allowed_google_url("https://evil.example.com/phish"));
+    }
+
+    #[test]
+    fn validates_allowed_external_urls() {
+        assert!(is_allowed_external_url("https://elink-config.github.io/"));
+        assert!(is_allowed_external_url("http://127.0.0.1:45678/?token=abc"));
+        assert!(is_allowed_external_url("https://accounts.google.com/v3/signin/continue"));
+        assert!(!is_allowed_external_url("http://evil.com"));
+        assert!(!is_allowed_external_url("https://evil.com"));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
     }
 }

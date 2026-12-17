@@ -1,6 +1,9 @@
 mod agy_cli;
 mod credentials;
 mod eink_ble;
+#[cfg(target_os = "windows")]
+mod eink_ble_win;
+mod eink_bridge;
 mod eink_renderer;
 mod host_sync;
 mod mcp;
@@ -10,6 +13,7 @@ mod ota;
 mod session_analytics;
 mod statusline;
 mod telemetry;
+mod tls_certs;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -32,6 +36,9 @@ use crate::credentials::{
     claude_cli_dir, detect_native_login_status, gemini_cli_dir, is_valid_account_color,
     load_vault, now_ms, pick_newly_logged_in_credential, read_file_agy_credential,
     read_native_agy_credential, reorder_vault_accounts, save_vault, write_native_agy_credential,
+};
+use crate::eink_bridge::{
+    EinkBridgeFramePayload, EinkBridgeReceipt, EinkBridgeServer, FrameProvider, ReceiptHandler,
 };
 use crate::eink_renderer::{render_zsd_eink_frame, EinkRenderedFrame};
 use crate::host_sync::{
@@ -92,6 +99,7 @@ struct SharedInner {
     rate_limit_backoff: HashMap<String, (i64, u32)>,
     eink_status: EinkSyncStatus,
     last_eink_push_at: Option<Instant>,
+    eink_bridge: Option<EinkBridgeServer>,
 }
 
 #[derive(Clone)]
@@ -129,6 +137,7 @@ pub struct AppSettingsPatch {
     pub eink_use_flash_slot: Option<bool>,
     pub eink_footer_text: Option<String>,
     pub eink_layout: Option<String>,
+    pub custom_ca_cert_path: Option<String>,
 }
 
 fn pin_active_account_first(vault: &mut VaultFileData) {
@@ -187,6 +196,9 @@ fn is_quota_auth_error(snap: &Option<QuotaSnapshot>) -> bool {
         return false;
     }
     let err = s.error.as_deref().unwrap_or("").to_lowercase();
+    if tls_certs::is_tls_cert_error(&err) {
+        return false;
+    }
     if err.contains("eligibility check failed") || err.contains("not eligible") {
         return false;
     }
@@ -408,10 +420,47 @@ async fn execute_eink_push(app: &AppHandle, state: &AppState) -> Result<Dashboar
     push_res.map(|_| out_state)
 }
 
+fn format_tray_tooltip(telemetry: &TelemetrySummary) -> String {
+    let busy: Vec<&crate::models::SessionStat> = telemetry
+        .recent_sessions
+        .iter()
+        .filter(|s| s.is_busy)
+        .collect();
+    let pool: Vec<&crate::models::SessionStat> = if busy.is_empty() {
+        telemetry.recent_sessions.iter().take(4).collect()
+    } else {
+        busy
+    };
+    let new_n = pool
+        .iter()
+        .filter(|s| s.recommended_action == "new_session")
+        .count();
+    let cmp_n = pool
+        .iter()
+        .filter(|s| s.recommended_action == "compact")
+        .count();
+    let mut parts = Vec::new();
+    if new_n > 0 {
+        parts.push(format!("{new_n} phiên nên đổi"));
+    }
+    if cmp_n > 0 {
+        parts.push(format!("{cmp_n} phiên nên /compact"));
+    }
+    if parts.is_empty() {
+        "zSD — Antigravity & Claude Code Monitor".to_string()
+    } else {
+        format!("zSD — {}", parts.join(" · "))
+    }
+}
+
 fn emit_state(app: &AppHandle, state: &AppState) {
     if let Ok(guard) = state.inner.lock() {
         let payload = build_dashboard_state(&guard);
+        let tip = format_tray_tooltip(&guard.telemetry);
         let _ = app.emit("zsd://state", payload);
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let _ = tray.set_tooltip(Some(tip));
+        }
     }
 }
 
@@ -452,7 +501,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
     }
     emit_state(app, state);
 
-    let (target_ids, active_id_opt, pace_ms) = {
+    let (target_ids, active_id_opt, pace_ms, custom_ca_opt) = {
         let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
         // Auto-sync any active native login into vault if it's already a tracked account
         if let Ok(Some(native)) = read_native_agy_credential() {
@@ -512,7 +561,11 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
         } else {
             1400u64
         };
-        (ids, active_id, pace)
+        let custom_ca = {
+            let trimmed = guard.settings.custom_ca_cert_path.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        };
+        (ids, active_id, pace, custom_ca)
     };
 
     // If no saved accounts yet, probe native agy directly without touching vault
@@ -523,7 +576,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
             .map(|g| !g.vault.accounts.is_empty())
             .unwrap_or(false);
         if !has_vault_accounts {
-            let snap = normalize_quota_snapshot(run_agy_usage());
+            let snap = normalize_quota_snapshot(run_agy_usage(custom_ca_opt.as_deref()));
             let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
             if snap.status == "ok" {
                 let _ = capture_current_login_into_vault(&mut guard.vault, None);
@@ -596,7 +649,7 @@ fn run_refresh_sync(app: &AppHandle, state: &AppState, scope: &str) -> Result<Da
                     }
                 }
             }
-            let snap = normalize_quota_snapshot(run_agy_usage());
+            let snap = normalize_quota_snapshot(run_agy_usage(custom_ca_opt.as_deref()));
             let is_rate_limited = is_quota_rate_limit_error(&Some(snap.clone()));
             if is_quota_auth_error(&Some(snap.clone())) {
                 consecutive_auth_errors += 1;
@@ -1253,6 +1306,14 @@ async fn update_settings(
                 guard.settings.eink_layout = layout;
             }
         }
+        if let Some(ca_path) = patch.custom_ca_cert_path {
+            let trimmed = ca_path.trim().to_string();
+            if !trimmed.is_empty() {
+                tls_certs::parse_custom_ca_file(std::path::Path::new(&trimmed))?;
+            }
+            guard.settings.custom_ca_cert_path = trimmed;
+            tls_certs::invalidate_ca_bundle_cache();
+        }
 
         guard.host_server.update_config(
             guard.settings.host_server_enabled,
@@ -1670,11 +1731,15 @@ async fn start_google_sign_in(
             });
         }
 
-        let prev_selected = state_clone
+        let (prev_selected, custom_ca_opt) = state_clone
             .inner
             .lock()
-            .map(|g| g.vault.selected_account_id.clone())
-            .unwrap_or(None);
+            .map(|g| {
+                let ca = g.settings.custom_ca_cert_path.trim();
+                let ca_opt = if ca.is_empty() { None } else { Some(ca.to_string()) };
+                (g.vault.selected_account_id.clone(), ca_opt)
+            })
+            .unwrap_or((None, None));
 
         let mut cmd = Command::new(bin);
         cmd.args(["acp", "--login"])
@@ -1685,6 +1750,7 @@ async fn start_google_sign_in(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        tls_certs::apply_agy_tls_env(&mut cmd, custom_ca_opt.as_deref());
         configure_hidden_command(&mut cmd);
 
         let mut child = cmd
@@ -1872,6 +1938,9 @@ async fn submit_google_sign_in_code(
                 let _ = write_native_agy_credential(&prev);
             }
             let detail_msg = match diag {
+                Some(d) if tls_certs::is_tls_cert_error(&d) => format!(
+                    "Lỗi chứng chỉ TLS (x509) khi kết nối oauth2.googleapis.com: {d}. Mạng công ty / proxy / antivirus đang chặn hoặc ký lại HTTPS. Hãy chọn/dán file chứng chỉ CA công ty (.pem / .crt) bên dưới để lưu và thử lại, hoặc đăng nhập `agy` qua terminal rồi bấm 'Lưu vào Vault'."
+                ),
                 Some(d) => format!("Đăng nhập thất bại: {d} (mã Google chỉ dùng 1 lần — hãy bấm Đăng nhập lại để lấy mã mới)."),
                 None => "Đăng nhập thất bại hoặc mã không hợp lệ (mã Google chỉ dùng 1 lần — hãy lấy mã mới).".to_string(),
             };
@@ -1965,6 +2034,21 @@ async fn open_auth_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_tls_ca_status(state: State<'_, AppState>) -> Result<String, String> {
+    let custom_ca = state
+        .inner
+        .lock()
+        .ok()
+        .map(|g| g.settings.custom_ca_cert_path.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let info = tls_certs::ensure_merged_ca_bundle(custom_ca.as_deref())?;
+    Ok(format!(
+        "CA bundle sẵn sàng: {} chứng chỉ (Mozilla {}, OS {}, bổ sung {}, tuỳ chọn {})",
+        info.cert_count, info.webpki_count, info.native_count, info.extra_count, info.custom_loaded
+    ))
+}
+
+#[tauri::command]
 async fn eink_preview_cmd(state: State<'_, AppState>) -> Result<EinkPreviewPayload, String> {
     use base64::Engine as _;
     let frame = {
@@ -1988,7 +2072,7 @@ async fn eink_scan_devices_cmd(
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let timeout = if has_target { 9 } else { 7 };
+    let timeout = if has_target { 15 } else { 12 };
     eink_ble::scan_eink_devices_targeted(
         target_query.as_deref(),
         include_all_ble.unwrap_or(false),
@@ -2024,6 +2108,102 @@ async fn eink_sync_clock_cmd(
         (dev_id, dev_name, mode)
     };
     eink_ble::sync_clock_mode_eink(&dev_id, &dev_name, mode).await
+}
+
+#[tauri::command]
+async fn eink_open_web_bridge_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let existing_url = state
+        .inner
+        .lock()
+        .ok()
+        .and_then(|g| g.eink_bridge.as_ref().map(|b| b.url()));
+
+    let url = if let Some(u) = existing_url {
+        u
+    } else {
+        let st_frame = state.inner().clone();
+        let frame_provider: FrameProvider = Arc::new(move || {
+            use base64::Engine as _;
+            let guard = st_frame
+                .inner
+                .lock()
+                .map_err(|_| "State poisoned".to_string())?;
+            let frame = build_active_eink_frame(&guard);
+            Ok(EinkBridgeFramePayload {
+                width: frame.width,
+                height: frame.height,
+                signature: frame.signature,
+                pixels_b64: base64::engine::general_purpose::STANDARD.encode(&frame.pixels),
+                bw_b64: base64::engine::general_purpose::STANDARD.encode(&frame.bw_plane),
+                red_b64: base64::engine::general_purpose::STANDARD.encode(&frame.red_plane),
+                use_flash_slot: guard.settings.eink_use_flash_slot,
+                layout: guard.settings.eink_layout.clone(),
+                target_name: guard.settings.eink_device_name.clone(),
+            })
+        });
+
+        let app_rcpt = app.clone();
+        let st_rcpt = state.inner().clone();
+        let receipt_handler: ReceiptHandler = Arc::new(move |rcpt: EinkBridgeReceipt| {
+            let out_state = {
+                let mut guard = st_rcpt
+                    .inner
+                    .lock()
+                    .map_err(|_| "State poisoned".to_string())?;
+                if let Some(mac_raw) = rcpt.mac.as_deref() {
+                    if let Some(mac_u64) = eink_ble::parse_full_mac_u64(mac_raw) {
+                        guard.settings.eink_device_id = eink_ble::format_mac_u64(mac_u64);
+                    }
+                }
+                if !rcpt.device_name.trim().is_empty() {
+                    guard.settings.eink_device_name = rcpt.device_name.trim().to_string();
+                }
+                guard.settings.eink_enabled = true;
+                save_settings(&guard.settings);
+
+                guard.eink_status.last_device_name = Some(rcpt.device_name);
+                if rcpt.fw.is_some() {
+                    guard.eink_status.last_fw = rcpt.fw;
+                }
+                if rcpt.mtu.is_some() {
+                    guard.eink_status.last_mtu = rcpt.mtu;
+                }
+                if rcpt.batt_mv.is_some() {
+                    guard.eink_status.last_batt_mv = rcpt.batt_mv;
+                }
+                if rcpt.temp_c.is_some() {
+                    guard.eink_status.last_temp_c = rcpt.temp_c;
+                }
+                if rcpt.push_performed {
+                    let frame = build_active_eink_frame(&guard);
+                    guard.eink_status.last_push_ms = now_ms();
+                    guard.eink_status.last_duration_ms = rcpt.duration_ms;
+                    guard.eink_status.last_signature = frame.signature;
+                    guard.eink_status.last_error = None;
+                    guard.last_eink_push_at = Some(Instant::now());
+                }
+                build_dashboard_state(&guard)
+            };
+            let _ = app_rcpt.emit("zsd://state", out_state);
+            Ok(())
+        });
+
+        let srv = EinkBridgeServer::start(frame_provider, receipt_handler)?;
+        let url = srv.url();
+        let mut guard = state.inner.lock().map_err(|_| "State poisoned".to_string())?;
+        if let Some(existing) = guard.eink_bridge.as_ref() {
+            existing.url()
+        } else {
+            guard.eink_bridge = Some(srv);
+            url
+        }
+    };
+
+    open_url_in_browser(&url)?;
+    Ok(url)
 }
 
 #[tauri::command]
@@ -2278,6 +2458,7 @@ pub fn run() {
             rate_limit_backoff: HashMap::new(),
             eink_status: EinkSyncStatus::default(),
             last_eink_push_at: None,
+            eink_bridge: None,
         })),
         probe_lock: Arc::new(Mutex::new(())),
     };
@@ -2300,9 +2481,15 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let state_for_menu = state_setup.clone();
 
-            let _tray = TrayIconBuilder::new()
+            let initial_tip = state_for_menu
+                .inner
+                .lock()
+                .map(|g| format_tray_tooltip(&g.telemetry))
+                .unwrap_or_else(|_| "zSD — Antigravity & Claude Code Monitor".to_string());
+
+            let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon_templated(tray_icon)
-                .tooltip("zSD — Antigravity & Claude Code Monitor")
+                .tooltip(initial_tip)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -2480,12 +2667,14 @@ pub fn run() {
             get_sign_in_state,
             start_google_sign_in,
             open_auth_url,
+            get_tls_ca_status,
             submit_google_sign_in_code,
             cancel_google_sign_in,
             eink_preview_cmd,
             eink_scan_devices_cmd,
             eink_push_now_cmd,
             eink_sync_clock_cmd,
+            eink_open_web_bridge_cmd,
             hide_window,
             quit_app,
         ])

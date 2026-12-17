@@ -8,7 +8,10 @@ use std::time::UNIX_EPOCH;
 
 use crate::credentials::{claude_cli_dir, gemini_cli_dir, now_ms};
 use crate::models::{ModelTokenStat, SessionStat, TelemetrySummary};
-use crate::session_analytics::{compute_optimum_score, compute_step_cost, SessionStepPoint};
+use crate::session_analytics::{
+    build_context_sparkline, compute_optimum_score_for_model, compute_step_cost,
+    detect_compactions, SessionStepPoint,
+};
 
 #[derive(Debug, Clone)]
 struct CachedTranscript {
@@ -36,8 +39,18 @@ struct CachedTranscript {
     total_cost: f64,
     total_cache_saved: f64,
     current_context: u64,
+    peak_context: u64,
+    context_window_limit: u64,
+    context_compact_at: u64,
+    context_new_session_at: u64,
+    context_window_pct: f64,
+    compaction_count: u32,
+    recent_cache_pct: f64,
     optimum_score: u8,
     optimum_state: String,
+    recommended_action: String,
+    action_reason: String,
+    context_sparkline: Vec<u64>,
     total_turns: i64,
     primary_model: String,
     session_title: Option<String>,
@@ -189,6 +202,27 @@ fn resolve_claude_active_display(configured: Option<String>, observed_claude_mod
     }
 }
 
+fn extract_workspace_name(workspace_uris: &str) -> String {
+    let trimmed = workspace_uris.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first_uri = serde_json::from_str::<Vec<String>>(trimmed)
+        .ok()
+        .and_then(|arr| arr.into_iter().find(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| trimmed.to_string());
+    let no_scheme = first_uri
+        .trim()
+        .strip_prefix("file://")
+        .unwrap_or(first_uri.trim());
+    no_scheme
+        .trim_end_matches(|c| c == '/' || c == '\\')
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
 impl TelemetryScanner {
     pub fn scan(&mut self) -> TelemetrySummary {
         let ts = now_ms();
@@ -198,7 +232,7 @@ impl TelemetryScanner {
         let week_cutoff = now_utc - Duration::days(7);
         let week_cutoff_epoch = week_cutoff.timestamp().max(0) as u64 - 86_400;
 
-        let mut db_rows: Vec<(String, String, String, i64, bool)> = Vec::new();
+        let mut db_rows: Vec<(String, String, String, i64, bool, String)> = Vec::new();
         let mut active_sessions: u64 = 0;
 
         let mut five_h_turns = 0u64;
@@ -221,8 +255,7 @@ impl TelemetryScanner {
         let mut week_cache_saved = 0.0f64;
 
         let mut agg_models: HashMap<(String, String), (u64, u64, u64, u64)> = HashMap::new();
-        let mut per_conv_totals: HashMap<String, (u64, u64, u64, String, f64, f64, u64, u8, String)> =
-            HashMap::new();
+        let mut per_conv_totals: HashMap<String, CachedTranscript> = HashMap::new();
         let mut claude_sessions: Vec<SessionStat> = Vec::new();
         let mut observed_claude_models: Vec<(String, String)> = Vec::new();
 
@@ -242,7 +275,29 @@ impl TelemetryScanner {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 ) {
                     let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 150;");
-                    if let Ok(mut stmt) = conn.prepare(
+                    let primary_sql = "SELECT conversation_id, title, last_modified_time, step_count, not_fully_idle, COALESCE(workspace_uris, '')
+                         FROM conversation_summaries
+                         WHERE COALESCE(nesting_depth, 0) = 0
+                         ORDER BY last_modified_time DESC
+                         LIMIT 40";
+                    if let Ok(mut stmt) = conn.prepare(primary_sql) {
+                        if let Ok(rows) = stmt.query_map([], |row| {
+                            let cid: String = row.get(0)?;
+                            let title: String = row.get(1)?;
+                            let modified: String = row.get(2)?;
+                            let steps: i64 = row.get(3)?;
+                            let busy_val: i64 = row.get(4).unwrap_or(0);
+                            let ws_uris: String = row.get(5).unwrap_or_default();
+                            Ok((cid, title, modified, steps, busy_val != 0, ws_uris))
+                        }) {
+                            for r in rows.flatten() {
+                                if r.4 {
+                                    active_sessions += 1;
+                                }
+                                db_rows.push(r);
+                            }
+                        }
+                    } else if let Ok(mut stmt) = conn.prepare(
                         "SELECT conversation_id, title, last_modified_time, step_count, not_fully_idle
                          FROM conversation_summaries
                          ORDER BY last_modified_time DESC
@@ -254,7 +309,7 @@ impl TelemetryScanner {
                             let modified: String = row.get(2)?;
                             let steps: i64 = row.get(3)?;
                             let busy_val: i64 = row.get(4).unwrap_or(0);
-                            Ok((cid, title, modified, steps, busy_val != 0))
+                            Ok((cid, title, modified, steps, busy_val != 0, String::new()))
                         }) {
                             for r in rows.flatten() {
                                 if r.4 {
@@ -356,20 +411,7 @@ impl TelemetryScanner {
                     slot.3 += o;
                 }
 
-                per_conv_totals.insert(
-                    conv_id,
-                    (
-                        parsed.total_in,
-                        parsed.total_cache,
-                        parsed.total_out,
-                        parsed.primary_model,
-                        parsed.total_cost,
-                        parsed.total_cache_saved,
-                        parsed.current_context,
-                        parsed.optimum_score,
-                        parsed.optimum_state,
-                    ),
-                );
+                per_conv_totals.insert(conv_id, parsed);
             }
         }
 
@@ -478,6 +520,7 @@ impl TelemetryScanner {
                                             conversation_id: cid,
                                             title,
                                             source: "claude-code".to_string(),
+                                            workspace: fallback_title.clone(),
                                             last_modified: parsed.last_ts.clone(),
                                             step_count: parsed.total_turns,
                                             is_busy: false,
@@ -488,8 +531,18 @@ impl TelemetryScanner {
                                             estimated_cost_usd: parsed.total_cost,
                                             cache_saved_usd: parsed.total_cache_saved,
                                             current_context: parsed.current_context,
+                                            peak_context: parsed.peak_context,
+                                            context_window_limit: parsed.context_window_limit,
+                                            context_compact_at: parsed.context_compact_at,
+                                            context_new_session_at: parsed.context_new_session_at,
+                                            context_window_pct: parsed.context_window_pct,
+                                            compaction_count: parsed.compaction_count,
+                                            recent_cache_pct: parsed.recent_cache_pct,
                                             optimum_score: parsed.optimum_score,
                                             optimum_state: parsed.optimum_state.clone(),
+                                            recommended_action: parsed.recommended_action.clone(),
+                                            action_reason: parsed.action_reason.clone(),
+                                            context_sparkline: parsed.context_sparkline.clone(),
                                         });
                                     }
                                 }
@@ -532,54 +585,80 @@ impl TelemetryScanner {
         let mut recent_sessions: Vec<SessionStat> = db_rows
             .into_iter()
             .take(12)
-            .map(|(cid, title, last_modified, step_count, is_busy)| {
-                let (
-                    input_tokens,
-                    cache_read_tokens,
-                    output_tokens,
-                    primary_model,
-                    estimated_cost_usd,
-                    cache_saved_usd,
-                    current_context,
-                    optimum_score,
-                    optimum_state,
-                ) = per_conv_totals.get(&cid).cloned().unwrap_or((
-                    0,
-                    0,
-                    0,
-                    "—".to_string(),
-                    0.0,
-                    0.0,
-                    0,
-                    100,
-                    "wait".to_string(),
-                ));
-                SessionStat {
-                    conversation_id: cid,
-                    title: if title.trim().is_empty() {
-                        "Untitled session".to_string()
-                    } else {
-                        title
-                    },
-                    source: "agy-cli".to_string(),
-                    last_modified,
-                    step_count,
-                    is_busy,
-                    input_tokens,
-                    cache_read_tokens,
-                    output_tokens,
-                    primary_model,
-                    estimated_cost_usd,
-                    cache_saved_usd,
-                    current_context,
-                    optimum_score,
-                    optimum_state,
+            .map(|(cid, title, last_modified, step_count, is_busy, ws_uris)| {
+                let workspace = extract_workspace_name(&ws_uris);
+                if let Some(p) = per_conv_totals.get(&cid) {
+                    SessionStat {
+                        conversation_id: cid,
+                        title: if title.trim().is_empty() {
+                            "Untitled session".to_string()
+                        } else {
+                            title
+                        },
+                        source: "agy-cli".to_string(),
+                        workspace,
+                        last_modified,
+                        step_count,
+                        is_busy,
+                        input_tokens: p.total_in,
+                        cache_read_tokens: p.total_cache,
+                        output_tokens: p.total_out,
+                        primary_model: p.primary_model.clone(),
+                        estimated_cost_usd: p.total_cost,
+                        cache_saved_usd: p.total_cache_saved,
+                        current_context: p.current_context,
+                        peak_context: p.peak_context,
+                        context_window_limit: p.context_window_limit,
+                        context_compact_at: p.context_compact_at,
+                        context_new_session_at: p.context_new_session_at,
+                        context_window_pct: p.context_window_pct,
+                        compaction_count: p.compaction_count,
+                        recent_cache_pct: p.recent_cache_pct,
+                        optimum_score: p.optimum_score,
+                        optimum_state: p.optimum_state.clone(),
+                        recommended_action: p.recommended_action.clone(),
+                        action_reason: p.action_reason.clone(),
+                        context_sparkline: p.context_sparkline.clone(),
+                    }
+                } else {
+                    SessionStat {
+                        conversation_id: cid,
+                        title: if title.trim().is_empty() {
+                            "Untitled session".to_string()
+                        } else {
+                            title
+                        },
+                        source: "agy-cli".to_string(),
+                        workspace,
+                        last_modified,
+                        step_count,
+                        is_busy,
+                        input_tokens: 0,
+                        cache_read_tokens: 0,
+                        output_tokens: 0,
+                        primary_model: "—".to_string(),
+                        estimated_cost_usd: 0.0,
+                        cache_saved_usd: 0.0,
+                        current_context: 0,
+                        peak_context: 0,
+                        context_window_limit: 1_000_000,
+                        context_compact_at: 150_000,
+                        context_new_session_at: 300_000,
+                        context_window_pct: 0.0,
+                        compaction_count: 0,
+                        recent_cache_pct: 0.0,
+                        optimum_score: 100,
+                        optimum_state: "wait".to_string(),
+                        recommended_action: "wait".to_string(),
+                        action_reason: String::new(),
+                        context_sparkline: Vec::new(),
+                    }
                 }
             })
             .collect();
         recent_sessions.extend(claude_sessions);
         recent_sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-        recent_sessions.truncate(10);
+        recent_sessions.truncate(12);
 
         let claude_active_model =
             resolve_claude_active_display(read_claude_configured_model(), &observed_claude_models);
@@ -647,8 +726,18 @@ fn empty_cached(mtime_secs: u64, size_bytes: u64) -> CachedTranscript {
         total_cost: 0.0,
         total_cache_saved: 0.0,
         current_context: 0,
+        peak_context: 0,
+        context_window_limit: 0,
+        context_compact_at: 0,
+        context_new_session_at: 0,
+        context_window_pct: 0.0,
+        compaction_count: 0,
+        recent_cache_pct: 0.0,
         optimum_score: 100,
         optimum_state: "wait".to_string(),
+        recommended_action: "wait".to_string(),
+        action_reason: String::new(),
+        context_sparkline: Vec::new(),
         total_turns: 0,
         primary_model: "—".to_string(),
         session_title: None,
@@ -723,6 +812,7 @@ fn finalize_cached_optimum(
     step_points: &[SessionStepPoint],
     peak_ctx: u64,
     user_turns: usize,
+    source: &str,
 ) {
     let total_in_all = out.total_in + out.total_cache;
     let overall_cache_pct = if total_in_all > 0 {
@@ -730,10 +820,28 @@ fn finalize_cached_optimum(
     } else {
         0.0
     };
-    let opt = compute_optimum_score(step_points, peak_ctx, overall_cache_pct, user_turns);
+    let compactions = detect_compactions(step_points);
+    let opt = compute_optimum_score_for_model(
+        step_points,
+        peak_ctx,
+        overall_cache_pct,
+        user_turns,
+        &out.primary_model,
+        source,
+    );
     out.current_context = opt.current_context;
+    out.peak_context = peak_ctx.max(opt.current_context);
+    out.context_window_limit = opt.context_window_limit;
+    out.context_compact_at = opt.ctx_compact_threshold;
+    out.context_new_session_at = opt.ctx_new_session_threshold;
+    out.context_window_pct = opt.window_pct;
+    out.compaction_count = opt.compaction_count;
+    out.recent_cache_pct = opt.recent_cache_pct;
     out.optimum_score = opt.score;
     out.optimum_state = opt.state;
+    out.recommended_action = opt.recommended_action;
+    out.action_reason = opt.reason;
+    out.context_sparkline = build_context_sparkline(step_points, &compactions, 24);
 }
 
 fn parse_agy_transcript(
@@ -752,6 +860,8 @@ fn parse_agy_transcript(
     let mut last_model = String::new();
     let mut user_turns = 0usize;
     let mut peak_ctx = 0u64;
+    let mut prev_ctx = 0u64;
+    let mut pending_compaction = false;
     let mut step_points = Vec::new();
 
     for (line_no, line) in reader.lines().map_while(Result::ok).enumerate() {
@@ -763,6 +873,8 @@ fn parse_agy_transcript(
             continue;
         };
         let step_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let is_agy_compact_marker = step_type == "CHECKPOINT"
+            || step_type.to_ascii_uppercase().contains("COMPACT");
         if step_type == "USER_INPUT" {
             user_turns += 1;
         }
@@ -781,6 +893,9 @@ fn parse_agy_transcript(
         let out_tok = val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let total_in = in_tok + cache_tok;
         if total_in + out_tok == 0 {
+            if is_agy_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         }
 
@@ -789,6 +904,21 @@ fn parse_agy_transcript(
         } else {
             "unknown".to_string()
         };
+        let delta_ctx = if prev_ctx > 0 {
+            total_in as i64 - prev_ctx as i64
+        } else {
+            total_in as i64
+        };
+        let is_explicit_compaction = if pending_compaction && prev_ctx > 0 && total_in < prev_ctx {
+            pending_compaction = false;
+            true
+        } else {
+            if !is_agy_compact_marker {
+                pending_compaction = false;
+            }
+            false
+        };
+        prev_ctx = total_in;
         peak_ctx = peak_ctx.max(total_in);
 
         let ts_str = val.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
@@ -804,6 +934,11 @@ fn parse_agy_transcript(
             five_h_cutoff,
             week_cutoff,
         );
+        let hit = if total_in > 0 {
+            ((cache_tok as f64 / total_in as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
         step_points.push(SessionStepPoint {
             step_index: val
                 .get("step_index")
@@ -815,15 +950,21 @@ fn parse_agy_transcript(
             cached_tokens: cache_tok,
             output_tokens: out_tok,
             total_input_tokens: total_in,
+            delta_context: delta_ctx,
+            cache_hit_pct: hit,
             total_cost: step_cost,
+            is_explicit_compaction,
             ..Default::default()
         });
+        if is_agy_compact_marker {
+            pending_compaction = true;
+        }
     }
 
     if !last_model.is_empty() {
         out.primary_model = last_model;
     }
-    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns);
+    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns, "agy-cli");
     out
 }
 
@@ -843,6 +984,8 @@ fn parse_claude_jsonl(
     let mut last_model = String::new();
     let mut user_turns = 0usize;
     let mut peak_ctx = 0u64;
+    let mut prev_ctx = 0u64;
+    let mut pending_compaction = false;
     let mut step_points = Vec::new();
 
     for (line_no, line) in reader.lines().map_while(Result::ok).enumerate() {
@@ -862,12 +1005,24 @@ fn parse_claude_jsonl(
         if line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"") {
             user_turns += 1;
         }
+        let fast_compact_hint = line.contains("\"compact_boundary\"")
+            || line.contains("\"isCompactSummary\"")
+            || line.contains("\"type\":\"summary\"")
+            || line.contains("\"type\": \"summary\"");
         if !line.contains("\"usage\"") || !line.contains("\"model\"") {
+            if fast_compact_hint {
+                pending_compaction = true;
+            }
             continue;
         }
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        let typ = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+        let is_compact_marker = subtype == "compact_boundary"
+            || val.get("isCompactSummary").and_then(|v| v.as_bool()) == Some(true)
+            || typ == "summary";
         if out.session_title.is_none() {
             if let Some(cwd) = val.get("cwd").and_then(|v| v.as_str()) {
                 if let Some(base) = Path::new(cwd).file_name().and_then(|s| s.to_str()) {
@@ -878,15 +1033,27 @@ fn parse_claude_jsonl(
             }
         }
         let Some(msg) = val.get("message") else {
+            if is_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         };
         let Some(model_raw) = msg.get("model").and_then(|v| v.as_str()) else {
+            if is_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         };
         if model_raw.is_empty() || model_raw == "<synthetic>" || model_raw == "unknown" {
+            if is_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         }
         let Some(usage) = msg.get("usage") else {
+            if is_compact_marker {
+                pending_compaction = true;
+            }
             continue;
         };
 
@@ -910,6 +1077,26 @@ fn parse_claude_jsonl(
         last_model = model_raw.to_string();
         let uncached_in = input_base + cache_create;
         let total_in = uncached_in + cache_read;
+        let delta_ctx = if prev_ctx > 0 {
+            total_in as i64 - prev_ctx as i64
+        } else {
+            total_in as i64
+        };
+        let is_explicit_compaction = if is_compact_marker && prev_ctx > 0 && total_in < prev_ctx {
+            true
+        } else if pending_compaction && prev_ctx > 0 && total_in < prev_ctx {
+            pending_compaction = false;
+            true
+        } else {
+            if !is_compact_marker {
+                pending_compaction = false;
+            }
+            false
+        };
+        if is_compact_marker && !is_explicit_compaction {
+            pending_compaction = true;
+        }
+        prev_ctx = total_in;
         peak_ctx = peak_ctx.max(total_in);
         let ts_str = val.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
         let step_cost = record_turn_buckets(
@@ -924,6 +1111,11 @@ fn parse_claude_jsonl(
             five_h_cutoff,
             week_cutoff,
         );
+        let hit = if total_in > 0 {
+            ((cache_read as f64 / total_in as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
         step_points.push(SessionStepPoint {
             step_index: line_no,
             model: model_raw.to_string(),
@@ -931,7 +1123,10 @@ fn parse_claude_jsonl(
             cached_tokens: cache_read,
             output_tokens: out_tok,
             total_input_tokens: total_in,
+            delta_context: delta_ctx,
+            cache_hit_pct: hit,
             total_cost: step_cost,
+            is_explicit_compaction,
             ..Default::default()
         });
     }
@@ -939,7 +1134,7 @@ fn parse_claude_jsonl(
     if !last_model.is_empty() {
         out.primary_model = last_model;
     }
-    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns);
+    finalize_cached_optimum(&mut out, &step_points, peak_ctx, user_turns, "claude-code");
     out
 }
 

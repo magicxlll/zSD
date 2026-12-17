@@ -68,6 +68,7 @@ export interface SessionStat {
   conversationId: string;
   title: string;
   source: string;
+  workspace: string;
   lastModified: string;
   stepCount: number;
   isBusy: boolean;
@@ -78,8 +79,18 @@ export interface SessionStat {
   estimatedCostUsd: number;
   cacheSavedUsd: number;
   currentContext: number;
+  peakContext: number;
+  contextWindowLimit: number;
+  contextCompactAt: number;
+  contextNewSessionAt: number;
+  contextWindowPct: number;
+  compactionCount: number;
+  recentCachePct: number;
   optimumScore: number;
   optimumState: string;
+  recommendedAction: string;
+  actionReason: string;
+  contextSparkline: number[];
 }
 
 export interface TelemetrySummary {
@@ -108,12 +119,46 @@ export interface TelemetrySummary {
   recentSessions: SessionStat[];
 }
 
+export interface CompactionEvent {
+  stepIndex: number;
+  beforeTokens: number;
+  afterTokens: number;
+  reductionPct: number;
+  explicit: boolean;
+}
+
+export interface ContextTimelinePoint {
+  stepIndex: number;
+  totalInputTokens: number;
+  cachedTokens: number;
+  uncachedInputTokens: number;
+  outputTokens: number;
+  windowPct: number;
+  cacheHitPct: number;
+  isCompaction: boolean;
+  isCacheReset: boolean;
+}
+
 export interface OptimumSummary {
   state: string;
   label: string;
   score: number;
   currentContext: number;
   ctxPct: number;
+  windowPct: number;
+  recommendedAction: string;
+  actionTitle: string;
+  actionGuide: string;
+  contextWindowLimit: number;
+  autoCompactAt: number;
+  ctxCompactThreshold: number;
+  ctxNewSessionThreshold: number;
+  compactionCount: number;
+  avgCtxGrowthPerStep: number;
+  estStepsToCompact: number | null;
+  estStepsToNewSession: number | null;
+  estStepsToAutoCompact: number | null;
+  cacheResetStep: number | null;
   marginalCost: number;
   meanCost: number;
   recentCachePct: number;
@@ -188,6 +233,13 @@ export interface SessionAnalyticsReport {
   peakContext: number;
   currentContext: number;
   ctxCrit: number;
+  contextWindowLimit: number;
+  autoCompactAt: number;
+  ctxCompactThreshold: number;
+  ctxNewSessionThreshold: number;
+  compactionCount: number;
+  compactions: CompactionEvent[];
+  contextTimeline: ContextTimelinePoint[];
   totalCost: number;
   inputCost: number;
   cacheCost: number;
@@ -222,6 +274,7 @@ export interface AppSettings {
   einkUseFlashSlot: boolean;
   einkFooterText: string;
   einkLayout: "portrait_calendar" | "landscape_dashboard";
+  customCaCertPath: string;
   windowWidth: number | null;
   windowHeight: number | null;
   hostServerEnabled: boolean;
